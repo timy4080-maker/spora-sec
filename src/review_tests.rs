@@ -343,3 +343,25 @@ fn shared_and_legacy_queues_keep_a_separate_bounded_reservation() -> Result<()> 
     assert_eq!(source.grant, QueueGrant::Shared);
     Ok(())
 }
+
+#[test]
+fn fresh_invitation_text_and_receipt_fit_a_slower_endpoint() -> Result<()> {
+    let mut sender = State::new()?;
+    let mut receiver = State::new()?;
+    let now = spora_core::now_ms();
+    sender.add_source(&new_id(), "http://127.0.0.1:7880")?;
+    let inv = sender.invite(&new_id(), &receiver.device.fingerprint(), now)?;
+    assert_eq!(inv.body.expires_ms, now - 30000 + spora_core::RETENTION_MS);
+    receiver.import(inv, &sender.device.fingerprint(), &new_id(), now - 30000)?;
+    for content in [
+        Content::Text("clock boundary".into()),
+        Content::Receipt {
+            original_message_id: new_id(),
+            read: false,
+        },
+    ] {
+        let op = sender.operation(new_id(), content, now)?;
+        assert_eq!(op.deliver_before_ms, now - 30000 + spora_core::RETENTION_MS);
+    }
+    Ok(())
+}

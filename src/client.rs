@@ -839,9 +839,7 @@ impl State {
             sender_device: self.device.id.clone(),
             device_generation: self.device.generation.clone(),
             sender_seq: *sequence,
-            deliver_before_ms: now
-                .checked_add(spora_core::RETENTION_MS)
-                .context("time overflow")?,
+            deliver_before_ms: crate::outbound_expiry(now)?,
             content,
         })
     }
