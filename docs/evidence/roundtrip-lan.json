@@ -1,0 +1,22 @@
+{
+  "path": "LAN rehearsal",
+  "base_commit": "c0f4538b517dafd8c4eb256416a2e859fd91d5cd",
+  "alice": {
+    "completed_at": "2026-12-01T09:10:47.936978+00:00",
+    "role": "alice",
+    "nonce": "5a720d0b053a4325bb3a66ca643e2e71",
+    "sent": "30444100ea1d4593b7eac9ab443c0be2",
+    "received": "39fb8cc9de414f28b9c3c785c6a4d432",
+    "stored": 2,
+    "device_processed": true
+  },
+  "bob": {
+    "completed_at": "2026-12-01T09:10:48.904561+00:00",
+    "role": "bob",
+    "nonce": "5a720d0b053a4325bb3a66ca643e2e71",
+    "sent": "39fb8cc9de414f28b9c3c785c6a4d432",
+    "received": "30444100ea1d4593b7eac9ab443c0be2",
+    "stored": 2,
+    "device_processed": true
+  }
+}
