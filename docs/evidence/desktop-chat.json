@@ -1,0 +1,15 @@
+{
+  "completed_at": "2026-12-01T09:07:13.442867+00:00",
+  "base_commit": "c0f4538b517dafd8c4eb256416a2e859fd91d5cd",
+  "windows_to_pi": "e742e922ba104371b65a9a1f1c15f7db",
+  "pi_to_windows": "c38c551cc2f544109fcc8327157fe12f",
+  "stages_shown": [
+    "queued",
+    "relay_stored 2/2",
+    "device_processed"
+  ],
+  "window_reopens": 2,
+  "messages_per_device": 1,
+  "both_receipts_verified": true,
+  "bob_offline_until_both_relays_stored": true
+}

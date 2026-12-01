@@ -1,0 +1,117 @@
+{
+  "base_commit": "c0f4538b517dafd8c4eb256416a2e859fd91d5cd",
+  "cargo_lock_sha256": "32fee88c46ef96be72ed3243bf78adfdae598fa952b57ddd860bf5b532947df4",
+  "binary_sha256": {
+    "Pi": "3b3bac4cf35144e56c059b8b82fb3ae4588f84b086014c51e094d93fc8060c71",
+    "Windows": "718e1051ed23f00c4485c2fb2b181f4f1de2c805ab8544f31f5678cd99acf5aa"
+  },
+  "suite": "SPORA_LIBSIGNAL_0_108_V1",
+  "pi_arch": "aarch64",
+  "keystore": {
+    "Windows": "CurrentUser DPAPI",
+    "Pi": "systemd host-encrypted service credential"
+  },
+  "tls": [
+    "TLSv1.3",
+    "TLSv1.3"
+  ],
+  "deliveries": [
+    {
+      "from": "Windows",
+      "to": "Pi",
+      "message_id": "336bef8fed1e452a9569ba9d4078f376",
+      "relay_copies": 2,
+      "received_messages": 1,
+      "processed_before_return": false,
+      "processed_after_return": true,
+      "mode": "restart-before-consume",
+      "copies_after_client_reopen": [
+        1,
+        1
+      ],
+      "copies_after_consume": [
+        0,
+        0
+      ]
+    },
+    {
+      "from": "Pi",
+      "to": "Windows",
+      "message_id": "36fd171fa55f4d658f13c12ff525534b",
+      "relay_copies": 2,
+      "received_messages": 1,
+      "processed_before_return": false,
+      "processed_after_return": true,
+      "mode": "restart-before-consume",
+      "copies_after_client_reopen": [
+        1,
+        1
+      ],
+      "copies_after_consume": [
+        0,
+        0
+      ]
+    },
+    {
+      "from": "Windows",
+      "to": "Pi",
+      "message_id": "db1a3444f40642179f3e405c973494af",
+      "relay_copies": 2,
+      "received_messages": 1,
+      "processed_before_return": false,
+      "processed_after_return": true,
+      "mode": "consume-before-apply",
+      "copies_after_client_reopen": [
+        1,
+        1
+      ],
+      "copies_after_consume": [
+        0,
+        0
+      ]
+    },
+    {
+      "from": "Pi",
+      "to": "Windows",
+      "message_id": "cf2b0b6725344ccfb7c7cf58c913bf35",
+      "relay_copies": 2,
+      "received_messages": 1,
+      "processed_before_return": false,
+      "processed_after_return": true,
+      "mode": "consume-before-apply",
+      "copies_after_client_reopen": [
+        1,
+        1
+      ],
+      "copies_after_consume": [
+        0,
+        0
+      ]
+    }
+  ],
+  "completed_at": "2026-12-01T09:07:02.252280+00:00",
+  "faults": [
+    {
+      "paused_relay_index": 0,
+      "message_id": "51d6d2417f75429093c8ecd0a094b418",
+      "copies_while_paused": 1,
+      "received_via_available_relay": true,
+      "copies_after_recovery": 2,
+      "same_request_id": true,
+      "unchanged_route_ids_and_expiry": true,
+      "received_messages": 1,
+      "processed_after_return": true
+    },
+    {
+      "paused_relay_index": 1,
+      "message_id": "9d75842c69fd4bcd91e3443969184302",
+      "copies_while_paused": 1,
+      "received_via_available_relay": true,
+      "copies_after_recovery": 2,
+      "same_request_id": true,
+      "unchanged_route_ids_and_expiry": true,
+      "received_messages": 1,
+      "processed_after_return": true
+    }
+  ]
+}
