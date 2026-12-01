@@ -136,7 +136,7 @@ impl State {
                 invitation_id: new_id(),
                 device: self.device.clone(),
                 recipient_fingerprint: for_fingerprint.into(),
-                expires_ms: now + spora_core::RETENTION_MS,
+                expires_ms: crate::outbound_expiry(now)?,
                 registration: c.identity.registration,
                 key_id: id,
                 prekey: pre.public_key.serialize().to_vec(),
@@ -187,7 +187,7 @@ impl State {
         ensure!(
             b.device.id != self.device.id
                 && b.expires_ms > now
-                && b.expires_ms <= now + spora_core::RETENTION_MS,
+                && b.expires_ms <= now.saturating_add(spora_core::RETENTION_MS),
             "invalid invitation lifetime/device"
         );
         let identity = IdentityKey::decode(&b.device.identity)?;

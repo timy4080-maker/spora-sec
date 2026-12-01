@@ -15,3 +15,5 @@
 - [Пакет внешнего security review](docs/security-review.md)
 
 Новый код этого репозитория: AGPL-3.0-only. Лицензии предыдущих репозиториев Spora не изменялись; их статус перечислен в [инвентаре зависимостей](docs/evidence/dependency-licenses.json).
+
+Сеанс переписки на Windows с клиентом на Raspberry Pi, запуск окна и результаты физических испытаний описаны в [отчёте по LAN-стенду](docs/physical-lan.md).

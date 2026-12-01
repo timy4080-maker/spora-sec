@@ -13,3 +13,9 @@ mod crypto_tests;
 
 mod retention;
 mod storage;
+
+/// Leave room for the supported clock difference at admission. Retries keep the original expiry.
+pub(crate) fn outbound_expiry(now: i64) -> anyhow::Result<i64> {
+    now.checked_add(spora_core::RETENTION_MS - 30_000)
+        .ok_or_else(|| anyhow::anyhow!("outgoing expiry overflow"))
+}
