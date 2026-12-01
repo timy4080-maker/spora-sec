@@ -365,3 +365,33 @@ fn fresh_invitation_text_and_receipt_fit_a_slower_endpoint() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn timeline_separates_peer_receipt_relay_storage_and_queue() -> Result<()> {
+    let (_dir, mut a, b) = setup()?;
+    let peer = b.device()?.id;
+    let now = spora_core::now_ms();
+    let id = a.send(&new_id(), std::slice::from_ref(&peer), "hello", now)?;
+    assert_eq!(a.timeline(&peer, now)?[0]["stage"], "queued");
+    a.modify(|s| {
+        s.outbox.values_mut().next().unwrap().relay_stored = true;
+        Ok(())
+    })?;
+    assert_eq!(a.timeline(&peer, now)?[0]["stage"], "relay_stored");
+    assert_eq!(
+        a.timeline(&peer, i64::MAX)?[0]["stage"],
+        "expired_unconfirmed"
+    );
+    a.modify(|s| {
+        s.messages
+            .get_mut(&id)
+            .unwrap()
+            .processed_by
+            .insert(peer.clone());
+        Ok(())
+    })?;
+    let row = &a.timeline(&peer, now)?[0];
+    assert_eq!(row["stage"], "device_processed");
+    assert!(row.get("route").is_none());
+    Ok(())
+}

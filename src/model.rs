@@ -227,6 +227,8 @@ pub(crate) struct Incoming {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LocalMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_at_ms: Option<i64>,
     pub operation: Operation,
     pub outgoing: bool,
     pub recipients: Vec<String>,

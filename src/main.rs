@@ -1,7 +1,9 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use spora_sec::{Client, Invitation, transport::HttpTransport};
+use std::io::Read;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -24,6 +26,14 @@ enum Command {
     Identity,
     Status,
     Messages,
+    Timeline {
+        #[arg(long)]
+        peer: String,
+    },
+    Routes {
+        #[arg(long)]
+        message: String,
+    },
     Queues,
     Queue {
         #[arg(long)]
@@ -56,8 +66,14 @@ enum Command {
         request: String,
         #[arg(long, value_delimiter = ',')]
         peers: Vec<String>,
+        #[arg(
+            long,
+            required_unless_present = "text_stdin",
+            conflicts_with = "text_stdin"
+        )]
+        text: Option<String>,
         #[arg(long)]
-        text: String,
+        text_stdin: bool,
     },
     Dispatch,
     Fetch {
@@ -68,6 +84,10 @@ enum Command {
     Apply,
     Receipts,
     Tick,
+    Watch {
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(250..=60000))]
+        interval_ms: u64,
+    },
     RetryAttention,
     ResumeSource {
         #[arg(long)]
@@ -113,7 +133,15 @@ fn run(args: Args) -> Result<()> {
             output(c.status()?)
         }
         Command::Status => output(c.status()?),
+        Command::Timeline { peer } => output(c.timeline(&peer, now)?),
         Command::Messages => output(c.messages()?),
+        Command::Routes { message } => {
+            let jobs: Vec<_> = c.outgoing()?.into_iter().filter(|j| j.message_id == message)
+                .map(|j| serde_json::json!({"service": j.route.route.service_id, "device": j.peer,
+                    "delivery_id":j.delivery_id,"expires_at_ms":j.put.expires_at_ms,"stored":j.relay_stored}))
+                .collect();
+            output(jobs)
+        }
         Command::Queues => output(c.queues()?),
         Command::Invite {
             request,
@@ -161,7 +189,22 @@ fn run(args: Args) -> Result<()> {
             request,
             peers,
             text,
-        } => output(c.send(&request, &peers, &text, now)?),
+            text_stdin: _,
+        } => {
+            let text = match text {
+                Some(value) => value,
+                None => {
+                    let mut value = String::new();
+                    std::io::stdin()
+                        .lock()
+                        .take(4097)
+                        .read_to_string(&mut value)?;
+                    ensure!(value.len() <= 4096, "text exceeds 4096 UTF-8 bytes");
+                    value
+                }
+            };
+            output(c.send(&request, &peers, &text, now)?)
+        }
         Command::Apply => output(c.apply(now)?),
         Command::Receipts => output(c.prepare_receipts(now)?),
         Command::RetryAttention => {
@@ -190,12 +233,22 @@ fn run(args: Args) -> Result<()> {
                 Command::Fetch { limit } => output(c.fetch_limit(&t, now, limit)?),
                 Command::Consume => output(c.consume(&t, now)?),
                 Command::Tick => {
-                    c.fetch(&t, now)?;
-                    c.consume(&t, now)?;
-                    c.apply(now)?;
-                    c.prepare_receipts(now)?;
-                    c.dispatch(&t, now)?;
+                    c.tick(&t)?;
                     output(c.status()?)
+                }
+                Command::Watch { interval_ms } => {
+                    let lock = std::fs::OpenOptions::new()
+                        .create(true)
+                        .truncate(false)
+                        .read(true)
+                        .write(true)
+                        .open(args.profile.join("worker.lock"))?;
+                    fs2::FileExt::try_lock_exclusive(&lock)
+                        .context("cannot start delivery worker: profile worker lock unavailable")?;
+                    loop {
+                        c.tick(&t)?;
+                        std::thread::sleep(Duration::from_millis(interval_ms));
+                    }
                 }
                 _ => unreachable!(),
             }

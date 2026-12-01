@@ -295,6 +295,79 @@ impl Client {
                     .count(),
         })
     }
+    pub fn tick(&mut self, transport: &impl Transport) -> Result<()> {
+        self.fetch(transport, spora_core::now_ms())?;
+        self.consume(transport, spora_core::now_ms())?;
+        self.apply(spora_core::now_ms())?;
+        self.prepare_receipts(spora_core::now_ms())?;
+        self.dispatch(transport, spora_core::now_ms())?;
+        Ok(())
+    }
+
+    /// A per-device view for the chat. No queue capabilities, key material or envelopes.
+    pub fn timeline(&self, peer: &str, now: i64) -> Result<Vec<serde_json::Value>> {
+        let state = self.load()?.state;
+        ensure!(state.peers.contains_key(peer), "unknown peer device");
+        let mut copies = std::collections::BTreeMap::new();
+        for job in state.outbox.values().filter(|job| job.peer == peer) {
+            let (total, stored, attention) = copies
+                .entry(job.message_id.as_str())
+                .or_insert((0, 0, false));
+            *total += 1;
+            *stored += usize::from(job.relay_stored);
+            *attention |= job.attention.is_some();
+        }
+        let mut messages: Vec<_> = state
+            .messages
+            .values()
+            .filter(|m| {
+                if m.outgoing {
+                    m.recipients.iter().any(|id| id == peer)
+                } else {
+                    m.operation.sender_device == peer
+                }
+            })
+            .collect();
+        messages.sort_by_key(|m| {
+            (
+                m.saved_at_ms,
+                m.operation.sender_seq,
+                &m.operation.message_id,
+            )
+        });
+        Ok(messages
+            .into_iter()
+            .filter_map(|m| {
+                let op = &m.operation;
+                let Content::Text(text) = &op.content else {
+                    return None;
+                };
+                let (total, stored, attention) = copies
+                    .get(op.message_id.as_str())
+                    .copied()
+                    .unwrap_or_default();
+                let stage = if !m.outgoing {
+                    "received"
+                } else if m.processed_by.contains(peer) {
+                    "device_processed"
+                } else if op.deliver_before_ms <= now {
+                    "expired_unconfirmed"
+                } else if stored > 0 {
+                    "relay_stored"
+                } else if attention {
+                    "attention"
+                } else if total > 0 {
+                    "queued"
+                } else {
+                    "unknown"
+                };
+                Some(
+                    serde_json::json!({"id":op.message_id,"outgoing":m.outgoing,"text":text,
+                "stage":stage,"routes":total,"stored":stored,"attention":attention}),
+                )
+            })
+            .collect())
+    }
     pub fn messages(&self) -> Result<Vec<LocalMessage>> {
         Ok(self.load()?.state.messages.into_values().collect())
     }
@@ -407,6 +480,7 @@ impl Client {
         plan.state.messages.insert(
             id.clone(),
             LocalMessage {
+                saved_at_ms: Some(now),
                 operation: op,
                 outgoing: true,
                 recipients: peers,
@@ -716,6 +790,7 @@ impl Client {
                         s.messages.insert(
                             format!("{peer}:{}", op.message_id),
                             LocalMessage {
+                                saved_at_ms: Some(now),
                                 operation: op.clone(),
                                 outgoing: false,
                                 recipients: vec![s.device.id.clone()],
