@@ -152,7 +152,7 @@ public final class ChatActivity extends Activity {
                     JSONObject packet=PilotLinks.decode(text);
                     switch(packet.getString("format")) {
                         case "spora-ticket-1":
-                            job(()->Engine.call(this,Engine.command("activate").put("ticket",packet)), ok->note("Участие активировано. Теперь создайте приглашение."),null);break;
+                            new AlertDialog.Builder(this).setTitle("Активировать личную ссылку?").setMessage("Приложение привяжет профиль к очередям из этой ссылки. Подтвердите, что получили её от оператора пилота.").setNegativeButton("Отмена",null).setPositiveButton("Активировать",(dialog,button)->job(()->Engine.call(this,Engine.command("activate").put("ticket",packet)), ok->note("Участие активировано. Теперь создайте приглашение."),null)).show();break;
                         case "spora-contact-1": fingerprint(packet);break;
                         case "spora-android-1": if(getPackageName().endsWith(".pilot")) throw new IllegalArgumentException("Для пилота нужна личная ссылка участия"); confirm(packet);break;
                         default: throw new IllegalArgumentException("Неизвестный тип ссылки");
@@ -171,7 +171,7 @@ public final class ChatActivity extends Activity {
     }
     private void support(int which) {
         if(which==0) sync();
-        if(which==1) job(()->call("retry"),r->{render(r);note("Доставка возобновлена");},null);
+        if(which==1) job(()->call("retry"),r->{DeliveryJob.resume(this);render(r);note("Доставка возобновлена");},null);
         if(which==2) job(()->call("contact-link"),r->share(PilotLinks.encode(r)),null);
         if(which==3) picker(REPLY);
         if(which==4) job(()->call("diagnostics"),r->share(r.toString()),null);
@@ -274,6 +274,7 @@ public final class ChatActivity extends Activity {
         job(() -> call("sync"), result -> {
             render(result);
             if(result.optInt("attention")>0) note("Доставка требует проверки · меню → Возобновить доставку");
+            else if(DeliveryJob.paused(this)) note("Фоновая доставка остановлена · меню → Возобновить доставку");
             else note("Последняя проверка · " + android.text.format.DateFormat.getTimeFormat(this).format(new java.util.Date()));
         }, () -> syncing = false);
     }

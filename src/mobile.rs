@@ -138,6 +138,53 @@ fn pilot_ticket(ticket: &Value) -> Result<Vec<Relay>> {
     Ok(relays)
 }
 
+// Format 1: definite-length CBOR, shortest integer widths, UTF-8 map keys
+// ordered by byte length then by bytes. Setup contains no floating point fields.
+fn setup_binding(value: &Value) -> Result<String> {
+    fn encode(e: &mut minicbor::Encoder<Vec<u8>>, v: &Value) -> Result<()> {
+        match v {
+            Value::Null => {
+                e.null()?;
+            }
+            Value::Bool(x) => {
+                e.bool(*x)?;
+            }
+            Value::String(x) => {
+                e.str(x)?;
+            }
+            Value::Number(x) => {
+                if let Some(n) = x.as_u64() {
+                    e.u64(n)?;
+                } else {
+                    e.i64(x.as_i64().context("integer expected")?)?;
+                }
+            }
+            Value::Array(a) => {
+                e.array(a.len() as u64)?;
+                for x in a {
+                    encode(e, x)?;
+                }
+            }
+            Value::Object(m) => {
+                let mut keys: Vec<_> = m.keys().collect();
+                keys.sort_by_key(|k| (k.len(), k.as_bytes()));
+                e.map(keys.len() as u64)?;
+                for key in keys {
+                    e.str(key)?;
+                    encode(e, &m[key])?;
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut encoder = minicbor::Encoder::new(Vec::new());
+    encoder.array(2)?.str("spora/setup-binding/v1")?;
+    encode(&mut encoder, value)?;
+    Ok(format!(
+        "cbor1:{}",
+        spora_core::digest(&encoder.into_writer())
+    ))
+}
 fn pair(c: &mut Client, root: &Path, key: &[u8; 32], cmd: &Value) -> Result<Value> {
     let setup: Setup = serde_json::from_value(cmd["setup"].clone())?;
     let inv = &setup.invitation;
@@ -173,16 +220,23 @@ fn pair(c: &mut Client, root: &Path, key: &[u8; 32], cmd: &Value) -> Result<Valu
         validate_endpoint(url, true)?;
     }
     let transport = HttpTransport::from_pem(Some(setup.ca_pem.as_bytes()))?;
-    let binding = spora_core::digest(&serde_json::to_vec(&cmd["setup"])?);
+    let binding = setup_binding(&cmd["setup"])?;
     let bindfile = root.join("setup-id");
-    if bindfile.try_exists()? {
-        ensure!(
-            fs::read_to_string(&bindfile)? == binding,
-            "another setup is already bound"
-        );
+    let stored = if bindfile.try_exists()? {
+        Some(fs::read_to_string(&bindfile)?)
+    } else {
+        None
+    };
+    if let Some(old) = stored.as_deref() {
+        let matches = if old.starts_with("cbor1:") {
+            old == binding
+        } else {
+            old == spora_core::digest(&serde_json::to_vec(&cmd["setup"])?)
+        };
+        ensure!(matches, "another setup is already bound");
     }
     let peer = c.import(inv.clone(), expected, &setup.conversation, now_ms())?;
-    if !bindfile.try_exists()? {
+    if stored.as_deref() != Some(&binding) {
         publish(root, "setup-id", binding.as_bytes())?;
     }
     let ids = provision(c, &transport, &setup.relays, Some(inv))?;
@@ -322,6 +376,22 @@ pub(super) fn execute(root: &Path, key: Zeroizing<[u8; 32]>, cmd: Value) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn setup_binding_uses_versioned_cbor() {
+        // Definite array, domain text, then a map in length-first order.
+        let mut bytes = vec![0x82, 0x76];
+        bytes.extend_from_slice(b"spora/setup-binding/v1");
+        bytes.extend_from_slice(&[0xa2, 0x61, b'z', 0x18, 0x18, 0x62, b'a', b'a', 0xf5]);
+        let value = json!({"aa":true,"z":24});
+        assert_eq!(
+            setup_binding(&value).unwrap(),
+            format!("cbor1:{}", spora_core::digest(&bytes))
+        );
+        assert_ne!(
+            setup_binding(&value).unwrap(),
+            setup_binding(&json!({"aa":false,"z":24})).unwrap()
+        );
+    }
     #[test]
     fn mobile_identity_reopens_only_with_original_key() {
         let root = tempfile::tempdir().unwrap();
