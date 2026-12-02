@@ -1,0 +1,37 @@
+{
+  "at": "2026-12-02T21:18:52.136974+00:00",
+  "honor_debug_contact_mode_restored": "600",
+  "honor_debug_failures_after_menu_resume": 0,
+  "honor_debug_job_after_resume": "waiting",
+  "realme_active_notifications_for_job_73": 1,
+  "realme_notifications_permission_restored": true,
+  "HONOR": {
+    "android": "17",
+    "package": "org.spora.sec.pair.pilot",
+    "version": "0.2.3",
+    "test_messages": {
+      "R4-c98ceedd380d": "Собеседник подтвердил получение",
+      "R4-1d56ed0d8529": "Получено",
+      "R4-7039f697b5b1": "Собеседник подтвердил получение",
+      "R4-f639efb6fd39": "Собеседник подтвердил получение"
+    }
+  },
+  "realme": {
+    "android": "16",
+    "package": "org.spora.sec.pilot",
+    "version": "0.2.3",
+    "test_messages": {}
+  },
+  "observed_failure_counts": [
+    1,
+    0,
+    1,
+    0,
+    1,
+    2,
+    3
+  ],
+  "job_absent_at_three": true,
+  "cancel_then_restart_then_offer": "ACTIVATE_FIRST",
+  "explicit_activation": "confirmed on isolated realme test profile with synthetic ticket"
+}
