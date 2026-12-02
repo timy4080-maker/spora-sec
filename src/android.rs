@@ -32,14 +32,23 @@ pub extern "system" fn Java_org_spora_sec_Engine_nativeCall(
         error => {
             let message = match error {
                 Ok(Err(err)) => match err.to_string().as_str() {
-                    "peer fingerprint mismatch" => "peer fingerprint mismatch",
-                    "setup belongs to another device" => "setup belongs to another device",
-                    _ => "Не удалось выполнить операцию Spora. Проверьте профиль и подключение.",
+                    "peer fingerprint mismatch" | "invalid peer fingerprint" => "PEER_FINGERPRINT",
+                    "setup belongs to another device" | "activation belongs to another device" => {
+                        "WRONG_DEVICE"
+                    }
+                    "contact already connected" => "ALREADY_CONNECTED",
+                    "another ticket is already active" | "another setup is already bound" => {
+                        "TICKET_BOUND"
+                    }
+                    "invalid pilot ticket" | "wrong pilot relays" => "INVALID_TICKET",
+                    "wrong conversation" => "WRONG_CONVERSATION",
+                    "open your activation link first" => "ACTIVATE_FIRST",
+                    _ => "CLIENT_ERROR",
                 }
                 .to_owned(),
                 _ => "native client failed".into(),
             };
-            if matches!(env.exception_check(), Ok(false)) {
+            if !matches!(env.exception_check(), Ok(true)) {
                 let _ = env.throw_new("java/lang/IllegalStateException", message);
             }
             std::ptr::null_mut()

@@ -62,10 +62,10 @@ def check(phone, bench, root):
     fp = bob["fingerprint"]
     if not identity["paired"]:
         config = read(pairing / "setup.json")
-        phone.rejects("pair", "fingerprint mismatch", setup=config, expected="0" * 64)
+        phone.rejects("pair", "PEER_FINGERPRINT", setup=config, expected="0" * 64)
         wrong = copy.deepcopy(config)
         wrong["invitation"]["body"]["recipient_fingerprint"] = "0" * 64
-        phone.rejects("pair", "another device", setup=wrong, expected=fp)
+        phone.rejects("pair", "WRONG_DEVICE", setup=wrong, expected=fp)
         phone.call("pair", setup=config, expected=fp)
     reply = root / "reply.json"
     if not reply.exists():
