@@ -1,0 +1,34 @@
+{
+  "completed": "2026-12-02T20:19:26.940369+00:00",
+  "honor": "MOBILE[LTE]",
+  "realme": "WIFI",
+  "received_once_each": true,
+  "processed_receipts_each": true,
+  "persisted_on_both": true,
+  "queue_records_consumed_payloads_remaining": [
+    [
+      [
+        2,
+        2,
+        0
+      ],
+      [
+        2,
+        2,
+        0
+      ]
+    ],
+    [
+      [
+        2,
+        2,
+        0
+      ],
+      [
+        2,
+        2,
+        0
+      ]
+    ]
+  ]
+}
