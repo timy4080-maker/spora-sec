@@ -1,0 +1,1 @@
+beforeProject { p -> p.plugins.withId('com.android.application') { p.androidComponents.finalizeDsl { d -> d.buildTypes.release.applicationIdSuffix = '.pair.pilot' } } }

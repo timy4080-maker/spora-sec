@@ -43,14 +43,19 @@ pub fn validate_endpoint(endpoint: &str, allow_tls: bool) -> Result<()> {
 
 impl HttpTransport {
     pub fn new(ca: Option<&Path>) -> Result<Self> {
+        let pem = ca.map(std::fs::read).transpose()?;
+        Self::from_pem(pem.as_deref())
+    }
+
+    pub(crate) fn from_pem(ca: Option<&[u8]>) -> Result<Self> {
         let mut builder = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .timeout(Duration::from_secs(4))
             .connect_timeout(Duration::from_secs(1));
         if let Some(ca) = ca {
-            let cert = reqwest::Certificate::from_pem(&std::fs::read(ca)?)
-                .map_err(|_| Error::InvalidArgument("lab CA"))?;
+            let cert =
+                reqwest::Certificate::from_pem(ca).map_err(|_| Error::InvalidArgument("lab CA"))?;
             builder = builder
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(cert);

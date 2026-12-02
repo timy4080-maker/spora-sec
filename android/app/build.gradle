@@ -1,0 +1,118 @@
+import org.gradle.process.ExecOperations
+import javax.inject.Inject
+
+plugins {
+    id 'com.android.application' version '8.13.2'
+}
+
+def rustTargets = [
+    'arm64-v8a': 'aarch64-linux-android',
+    'x86_64': 'x86_64-linux-android',
+]
+
+android {
+    namespace = 'org.spora.sec'
+    compileSdk = 36
+    ndkVersion = '28.2.13676358'
+
+    defaultConfig {
+        applicationId = 'org.spora.sec'
+        minSdk = 26
+        targetSdk = 36
+        versionCode = 4
+        versionName = '0.2.2'
+        testInstrumentationRunner = 'org.spora.sec.BenchRunner'
+        ndk.abiFilters.addAll(rustTargets.keySet())
+    }
+
+    signingConfigs {
+        pilot {
+            if (System.getenv('SPORA_SIGN_STORE')) {
+                storeFile file(System.getenv('SPORA_SIGN_STORE'))
+                storePassword System.getenv('SPORA_SIGN_PASSWORD')
+                keyAlias 'pilot'
+                keyPassword System.getenv('SPORA_SIGN_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            applicationIdSuffix '.pilot'
+            signingConfig signingConfigs.pilot
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+androidComponents {
+
+    onVariants(selector().all()) { variant ->
+        def workspace = rootDir.parentFile
+        def rust = tasks.register('buildSporaRust' + variant.name.capitalize(), BuildSporaRust) {
+            rustWorkspace.set(workspace)
+            inputs.files(fileTree(workspace) {
+                include 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'src/**'
+            }).withPathSensitivity(PathSensitivity.RELATIVE)
+            ndkDirectory.set(androidComponents.sdkComponents.ndkDirectory)
+            ndkProperties.set(ndkDirectory.file('source.properties'))
+            api.set(variant.minSdk.apiLevel)
+            targets.set(rustTargets)
+            cargoTarget.set(System.getenv('CARGO_TARGET_DIR') ? file(System.getenv('CARGO_TARGET_DIR')) : layout.buildDirectory.dir('cargo').get().asFile)
+        }
+        variant.sources.jniLibs.addGeneratedSourceDirectory(rust) { it.outputDirectory }
+    }
+}
+
+abstract class BuildSporaRust extends DefaultTask {
+    @Internal abstract DirectoryProperty getRustWorkspace()
+    @Internal abstract DirectoryProperty getNdkDirectory()
+    @InputFile @PathSensitive(PathSensitivity.NONE) abstract RegularFileProperty getNdkProperties()
+    @Input abstract Property<Integer> getApi()
+    @Input abstract MapProperty<String, String> getTargets()
+    @LocalState abstract DirectoryProperty getCargoTarget()
+    @OutputDirectory abstract DirectoryProperty getOutputDirectory()
+    @Inject abstract ExecOperations getProcesses()
+    @Inject abstract FileSystemOperations getFiles()
+
+    @TaskAction
+    void compile() {
+        File ndk = ndkDirectory.get().asFile
+        String executableExtension = System.getProperty('os.name').startsWith('Windows') ? '.exe' : ''
+        File prebuilt = new File(ndk, 'toolchains/llvm/prebuilt')
+        File toolchain = prebuilt.listFiles()?.find { new File(it, "bin/clang${executableExtension}").isFile() }
+        if (toolchain == null) {
+            throw new GradleException("Android NDK Clang was not found under ${prebuilt}")
+        }
+        File clang = new File(toolchain, "bin/clang${executableExtension}")
+        File ar = new File(toolchain, "bin/llvm-ar${executableExtension}")
+        File targetDir = cargoTarget.get().asFile
+        targets.get().each { abi, target ->
+            String targetEnv = target.replace('-', '_')
+            String cargoEnv = "CARGO_TARGET_${targetEnv.toUpperCase(Locale.ROOT)}"
+            String targetFlag = "--target=${target}${api.get()}"
+            processes.exec {
+                workingDir rustWorkspace.get().asFile
+                commandLine 'cargo', 'build', '--locked', '--release', '--lib',
+                    '--target', target, '--target-dir', targetDir.absolutePath
+                environment "CC_${targetEnv}", clang.absolutePath
+                environment "CXX_${targetEnv}", new File(toolchain, "bin/clang++${executableExtension}").absolutePath
+                environment "CXXFLAGS_${targetEnv}", targetFlag
+                environment "AR_${targetEnv}", ar.absolutePath
+                environment "CFLAGS_${targetEnv}", targetFlag
+                environment "${cargoEnv}_LINKER", clang.absolutePath
+                environment "${cargoEnv}_RUSTFLAGS", "-Clink-arg=${targetFlag} -Clink-arg=-Wl,-z,max-page-size=16384"
+            }
+        }
+        files.sync {
+            into outputDirectory
+            targets.get().each { abi, target ->
+                into(abi) {
+                    from(new File(targetDir, "${target}/release/libspora_sec.so"))
+                }
+            }
+        }
+    }
+}

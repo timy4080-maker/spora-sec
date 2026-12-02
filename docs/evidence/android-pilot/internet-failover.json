@@ -1,0 +1,21 @@
+{
+  "completed": "2026-12-02T12:44:26.116109+00:00",
+  "cases": [
+    {
+      "stopped": "https://191.217.225.231:19443",
+      "message_id": "104ab0ae37ad4ecd8aba208bbad1f519",
+      "delivered_during_outage": true,
+      "stored_after_restart": 2,
+      "recipient_rows": 1,
+      "device_processed": true
+    },
+    {
+      "stopped": "https://64.188.124.160:19443",
+      "message_id": "cb7569e7686949cc8425c5ffee118326",
+      "delivered_during_outage": true,
+      "stored_after_restart": 2,
+      "recipient_rows": 1,
+      "device_processed": true
+    }
+  ]
+}

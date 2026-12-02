@@ -378,6 +378,53 @@ impl State {
         let read = spora_core::to_b64(&vault::random::<32>());
         let write = spora_core::to_b64(&vault::random::<32>());
         let admin = vault::random::<32>();
+        self.install_source(
+            service,
+            endpoint,
+            crate::model::Reservation {
+                id: queue,
+                generation,
+                read,
+                write,
+                admin_hash: spora_core::digest(&admin),
+            },
+        )
+    }
+    pub(crate) fn install_source(
+        &mut self,
+        service: &str,
+        endpoint: &str,
+        reservation: crate::model::Reservation,
+    ) -> Result<String> {
+        let crate::model::Reservation {
+            id: queue,
+            generation,
+            read,
+            write,
+            admin_hash,
+        } = reservation;
+        ensure!(
+            valid_id(service)
+                && valid_id(&queue)
+                && valid_id(&generation)
+                && spora_core::from_b64(&read)?.len() == 32
+                && spora_core::from_b64(&write)?.len() == 32
+                && hex::decode(&admin_hash)?.len() == 32,
+            "invalid queue reservation"
+        );
+        crate::transport::validate_endpoint(endpoint, true)?;
+        if let Some(old) = self.sources.get(&queue) {
+            ensure!(
+                old.source.generation == generation
+                    && old.source.endpoint == endpoint
+                    && old.source.service_id == service
+                    && old.source.read_token == read
+                    && old.secure.route.write_token == write
+                    && old.provision.admin_token_hash == admin_hash,
+                "conflicting queue reservation"
+            );
+            return Ok(queue);
+        }
         let route = spora_core::Route {
             route_id: new_id(),
             version: 1,
@@ -413,7 +460,7 @@ impl State {
                     generation,
                     read_token_hash: spora_core::digest(&spora_core::from_b64(&read)?),
                     write_token_hash: spora_core::digest(&spora_core::from_b64(&write)?),
-                    admin_token_hash: spora_core::digest(&admin),
+                    admin_token_hash: admin_hash,
                 },
                 cursor: 0,
                 next_attempt_ms: 0,

@@ -70,6 +70,10 @@ impl Client {
         // is fail-closed and cannot silently recreate a live identity/key.
         vault::create_directory(dir)?;
         let key = vault::create_key(&dir.join("key.kek"), test_key)?;
+        Self::initialize(dir, key, test_key)
+    }
+
+    pub(crate) fn initialize(dir: &Path, key: Zeroizing<[u8; 32]>, test_key: bool) -> Result<Self> {
         let mut conn = Connection::open(dir.join("profile.db"))?;
         configure(&conn)?;
         let id = new_id();
@@ -99,6 +103,14 @@ impl Client {
     }
     pub fn open(dir: &Path, allow_test_key: bool) -> Result<Self> {
         let (key, test_key) = vault::open_key(&dir.join("key.kek"), allow_test_key)?;
+        Self::open_sealed(dir, key, test_key)
+    }
+
+    pub(crate) fn open_sealed(
+        dir: &Path,
+        key: Zeroizing<[u8; 32]>,
+        test_key: bool,
+    ) -> Result<Self> {
         let conn =
             Connection::open_with_flags(dir.join("profile.db"), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         configure(&conn)?;
@@ -376,6 +388,17 @@ impl Client {
     }
     pub fn add_source(&mut self, service: &str, endpoint: &str) -> Result<String> {
         self.mutate(ADMISSION_LIMIT, |s| s.add_source(service, endpoint))
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn use_reservation(
+        &mut self,
+        service: &str,
+        endpoint: &str,
+        q: &crate::model::Reservation,
+    ) -> Result<String> {
+        self.mutate(ADMISSION_LIMIT, |s| {
+            s.install_source(service, endpoint, q.clone())
+        })
     }
     pub fn queue_request(&self, queue: &str) -> Result<spora_core::QueueCreate> {
         Ok(self

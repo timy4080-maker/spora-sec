@@ -19,3 +19,9 @@ pub(crate) fn outbound_expiry(now: i64) -> anyhow::Result<i64> {
     now.checked_add(spora_core::RETENTION_MS - 30_000)
         .ok_or_else(|| anyhow::anyhow!("outgoing expiry overflow"))
 }
+
+#[cfg(target_os = "android")]
+mod android;
+
+#[cfg(any(target_os = "android", test))]
+mod mobile;
