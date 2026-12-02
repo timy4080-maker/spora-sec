@@ -10,7 +10,11 @@ def rustTargets = [
     'x86_64': 'x86_64-linux-android',
 ]
 
+def honorPilot = providers.gradleProperty('sporaHonor').orElse('false').get().toBoolean()
+
 android {
+    dependenciesInfo { includeInApk = false }
+    if (honorPilot) { sourceSets.release.res.setSrcDirs(['src/honor/res']) }
     namespace = 'org.spora.sec'
     compileSdk = 36
     ndkVersion = '28.2.13676358'
@@ -19,8 +23,8 @@ android {
         applicationId = 'org.spora.sec'
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = '0.2.2'
+        versionCode = 5
+        versionName = '0.2.3'
         testInstrumentationRunner = 'org.spora.sec.BenchRunner'
         ndk.abiFilters.addAll(rustTargets.keySet())
     }
@@ -37,7 +41,7 @@ android {
     }
     buildTypes {
         release {
-            applicationIdSuffix '.pilot'
+            applicationIdSuffix honorPilot ? '.pair.pilot' : '.pilot'
             signingConfig signingConfigs.pilot
         }
     }

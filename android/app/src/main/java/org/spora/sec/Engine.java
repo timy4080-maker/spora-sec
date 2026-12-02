@@ -77,7 +77,23 @@ final class Engine {
         File root = context.getNoBackupFilesDir();
         byte[] key = profileKey(root);
         try {
-            return new JSONObject(nativeCall(root.getAbsolutePath(), key, command.toString()));
+            String result = nativeCall(root.getAbsolutePath(), key, command.toString());
+            if (result == null) throw new IllegalStateException("JNI_ERROR");
+            return new JSONObject(result);
+        } catch (IllegalStateException failure) {
+            String code = String.valueOf(failure.getMessage());
+            String message;
+            switch (code) {
+                case "PEER_FINGERPRINT": message = "Проверьте отпечаток собеседника"; break;
+                case "WRONG_DEVICE": message = "Ссылка предназначена для другого устройства"; break;
+                case "ALREADY_CONNECTED": message = "Собеседник уже подключён"; break;
+                case "TICKET_BOUND": message = "К профилю уже привязана другая ссылка"; break;
+                case "INVALID_TICKET": message = "Неверная ссылка участия"; break;
+                case "WRONG_CONVERSATION": message = "Приглашение относится к другой переписке"; break;
+                case "ACTIVATE_FIRST": message = "Сначала откройте свою ссылку участия"; break;
+                default: message = "Проверьте профиль и подключение"; code = "CLIENT_ERROR";
+            }
+            throw new IllegalStateException(message + " (" + code + ")");
         } finally {
             Arrays.fill(key, (byte)0);
         }
