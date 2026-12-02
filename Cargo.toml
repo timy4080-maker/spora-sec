@@ -6,6 +6,12 @@ rust-version = "1.100"
 license = "AGPL-3.0-only"
 publish = false
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
+
 [dependencies]
 spora-core = { git = "https://github.com/timy4080-maker/spora-client.git", rev = "60804711d61290a0b973435bb776d330db313438" }
 libsignal-protocol = { git = "https://github.com/signalapp/libsignal.git", rev = "8be00c282001caa3585d18de0f044c6d500348ab" }

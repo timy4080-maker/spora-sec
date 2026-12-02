@@ -21,7 +21,7 @@ STAGES = {
 
 
 class Chat:
-    def __init__(self, root, command, peer, name):
+    def __init__(self, root, command, peer, name, *, remote_call=None):
         self.root, self.command, self.peer, self.name = root, command, peer, name
         self.pool = ThreadPoolExecutor(max_workers=2)
         self.pending = self.reading = self.request = self.previous = None
@@ -46,9 +46,13 @@ class Chat:
         self.button.pack(side="left", padx=(8, 0))
         self.entry.bind("<Return>", lambda event: self.send())
         self.entry.focus_set()
-        self.worker = subprocess.Popen([*command, "watch"], stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                       creationflags=FLAGS)
+        self.worker = None
+        if remote_call is None:
+            self.worker = subprocess.Popen([*command, "watch"], stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                           creationflags=FLAGS)
+        else:
+            self.call = remote_call
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.after(0, self.refresh)
 
@@ -116,7 +120,7 @@ class Chat:
             self.reading = None
         if self.reading is None:
             self.reading = self.pool.submit(self.call, ["timeline", "--peer", self.peer])
-        if self.worker.poll() is not None and self.worker.stderr:
+        if self.worker and self.worker.poll() is not None and self.worker.stderr:
             error = self.worker.stderr.read().decode("utf-8", "replace").strip()
             self.worker.stderr.close()
             self.worker.stderr = None
@@ -127,11 +131,12 @@ class Chat:
         if self.closed:
             return
         self.closed = True
-        if self.worker.poll() is None:
-            self.worker.terminate()
-        self.worker.wait()
-        if self.worker.stderr:
-            self.worker.stderr.close()
+        if self.worker:
+            if self.worker.poll() is None:
+                self.worker.terminate()
+            self.worker.wait()
+            if self.worker.stderr:
+                self.worker.stderr.close()
         self.pool.shutdown(wait=True, cancel_futures=True)
         self.root.destroy()
 
