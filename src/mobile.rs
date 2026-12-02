@@ -12,15 +12,7 @@ use zeroize::Zeroizing;
 
 const CONTACT: &[u8] = b"spora/android/contact/v1";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Reservation {
-    pub id: String,
-    pub generation: String,
-    pub read: String,
-    pub write: String,
-    pub admin_hash: String,
-}
+use crate::model::Reservation;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Relay {

@@ -394,18 +394,10 @@ impl Client {
         &mut self,
         service: &str,
         endpoint: &str,
-        q: &crate::mobile::Reservation,
+        q: &crate::model::Reservation,
     ) -> Result<String> {
         self.mutate(ADMISSION_LIMIT, |s| {
-            s.install_source(
-                service,
-                endpoint,
-                q.id.clone(),
-                q.generation.clone(),
-                q.read.clone(),
-                q.write.clone(),
-                q.admin_hash.clone(),
-            )
+            s.install_source(service, endpoint, q.clone())
         })
     }
     pub fn queue_request(&self, queue: &str) -> Result<spora_core::QueueCreate> {

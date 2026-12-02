@@ -329,3 +329,13 @@ impl Packet {
         })
     }
 }
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Reservation {
+    pub id: String,
+    pub generation: String,
+    pub read: String,
+    pub write: String,
+    pub admin_hash: String,
+}

@@ -381,23 +381,28 @@ impl State {
         self.install_source(
             service,
             endpoint,
-            queue,
-            generation,
-            read,
-            write,
-            spora_core::digest(&admin),
+            crate::model::Reservation {
+                id: queue,
+                generation,
+                read,
+                write,
+                admin_hash: spora_core::digest(&admin),
+            },
         )
     }
     pub(crate) fn install_source(
         &mut self,
         service: &str,
         endpoint: &str,
-        queue: String,
-        generation: String,
-        read: String,
-        write: String,
-        admin_hash: String,
+        reservation: crate::model::Reservation,
     ) -> Result<String> {
+        let crate::model::Reservation {
+            id: queue,
+            generation,
+            read,
+            write,
+            admin_hash,
+        } = reservation;
         ensure!(
             valid_id(service)
                 && valid_id(&queue)
