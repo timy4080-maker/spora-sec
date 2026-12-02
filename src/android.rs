@@ -31,10 +31,17 @@ pub extern "system" fn Java_org_spora_sec_Engine_nativeCall(
         Ok(Ok(value)) => value,
         error => {
             let message = match error {
-                Ok(Err(err)) => err.to_string(),
+                Ok(Err(err)) => match err.to_string().as_str() {
+                    "peer fingerprint mismatch" => "peer fingerprint mismatch",
+                    "setup belongs to another device" => "setup belongs to another device",
+                    _ => "Не удалось выполнить операцию Spora. Проверьте профиль и подключение.",
+                }
+                .to_owned(),
                 _ => "native client failed".into(),
             };
-            let _ = env.throw_new("java/lang/IllegalStateException", message);
+            if matches!(env.exception_check(), Ok(false)) {
+                let _ = env.throw_new("java/lang/IllegalStateException", message);
+            }
             std::ptr::null_mut()
         }
     }
