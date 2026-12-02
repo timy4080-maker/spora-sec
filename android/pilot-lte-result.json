@@ -1,0 +1,18 @@
+{
+  "checked": "2026-12-02T13:10:14.399983+00:00",
+  "phone": "HONOR 400 Pro",
+  "peer": "Raspberry Pi",
+  "default_network": "MOBILE",
+  "android_sent": "37a6afca74574a5699a0b10617e3d581",
+  "pi_reply": "074511af918c4ea28366e2e01bf6a342",
+  "reply_stored": 2,
+  "reply_status": "device_processed",
+  "android_displayed_once": true,
+  "background_job": "forced by Android JobScheduler while app in background",
+  "notification_posted": true,
+  "background_message": "186347eba19943ce95ea6beef3163ac9",
+  "installed_upgrade": "0.2.1 to 0.2.2",
+  "peer_id_preserved": true,
+  "history_preserved": true,
+  "post_upgrade_sent": "80d5205bac0b439dbd60624c49f1d9a7"
+}

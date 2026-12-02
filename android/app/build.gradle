@@ -19,12 +19,28 @@ android {
         applicationId = 'org.spora.sec'
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = '0.1.0'
+        versionCode = 4
+        versionName = '0.2.2'
         testInstrumentationRunner = 'org.spora.sec.BenchRunner'
         ndk.abiFilters.addAll(rustTargets.keySet())
     }
 
+    signingConfigs {
+        pilot {
+            if (System.getenv('SPORA_SIGN_STORE')) {
+                storeFile file(System.getenv('SPORA_SIGN_STORE'))
+                storePassword System.getenv('SPORA_SIGN_PASSWORD')
+                keyAlias 'pilot'
+                keyPassword System.getenv('SPORA_SIGN_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            applicationIdSuffix '.pilot'
+            signingConfig signingConfigs.pilot
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -32,10 +48,10 @@ android {
 }
 
 androidComponents {
-    beforeVariants(selector().withBuildType('release')) { it.enable = false }
-    onVariants(selector().withBuildType('debug')) { variant ->
+
+    onVariants(selector().all()) { variant ->
         def workspace = rootDir.parentFile
-        def rust = tasks.register('buildSporaRust', BuildSporaRust) {
+        def rust = tasks.register('buildSporaRust' + variant.name.capitalize(), BuildSporaRust) {
             rustWorkspace.set(workspace)
             inputs.files(fileTree(workspace) {
                 include 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'src/**'

@@ -389,6 +389,25 @@ impl Client {
     pub fn add_source(&mut self, service: &str, endpoint: &str) -> Result<String> {
         self.mutate(ADMISSION_LIMIT, |s| s.add_source(service, endpoint))
     }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn use_reservation(
+        &mut self,
+        service: &str,
+        endpoint: &str,
+        q: &crate::mobile::Reservation,
+    ) -> Result<String> {
+        self.mutate(ADMISSION_LIMIT, |s| {
+            s.install_source(
+                service,
+                endpoint,
+                q.id.clone(),
+                q.generation.clone(),
+                q.read.clone(),
+                q.write.clone(),
+                q.admin_hash.clone(),
+            )
+        })
+    }
     pub fn queue_request(&self, queue: &str) -> Result<spora_core::QueueCreate> {
         Ok(self
             .load()?

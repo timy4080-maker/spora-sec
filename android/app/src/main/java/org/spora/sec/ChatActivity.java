@@ -59,7 +59,15 @@ public final class ChatActivity extends Activity {
         root.addView(status);
         job(() -> call("identity"), identity -> {
             if (identity.getBoolean("paired")) chat();
-            else setupScreen(identity.getString("fingerprint"));
+            else {
+                setupScreen(identity.getString("fingerprint"));
+                Uri uri=getIntent().getData();
+                if(uri!=null && Intent.ACTION_VIEW.equals(getIntent().getAction())) {
+                    setIntent(new Intent());
+                    new AlertDialog.Builder(this).setTitle("Открыть приглашение Spora?").setNegativeButton("Отмена",null)
+                        .setPositiveButton("Открыть",(d,w)->openLink(uri.toString())).show();
+                }
+            }
         }, null);
     }
 
@@ -115,14 +123,61 @@ public final class ChatActivity extends Activity {
         root.removeAllViews();
         ScrollView panel = new ScrollView(this);
         LinearLayout form = column(); panel.addView(form); root.addView(panel);
-        form.addView(title("Подключить Боба"));
-        form.addView(label("Сохраните идентификатор и передайте его оператору стенда. Он подготовит файл подключения для этого телефона.", 17));
+        form.addView(title("Подключить собеседника"));
+        form.addView(label("Откройте личную ссылку участия. Обменяйтесь отпечатками с собеседником по доверенному каналу, затем отправьте ему приглашение.", 16));
+        form.addView(button("Вставить ссылку", this::paste));
+        form.addView(button("Создать приглашение", () -> fingerprint(null)));
+        form.addView(button("Поделиться отпечатком", () -> share(fingerprint)));
         form.addView(label("Отпечаток этого телефона", 14));
         TextView fp = label(fingerprint, 15); fp.setTypeface(Typeface.MONOSPACE);
         fp.setTextIsSelectable(true); form.addView(fp);
-        form.addView(button("Сохранить идентификатор", () -> picker(IDENTITY)));
-        form.addView(button("Открыть файл подключения", () -> picker(SETUP)));
+        if (!getPackageName().endsWith(".pilot")) form.addView(button("Сохранить идентификатор", () -> picker(IDENTITY)));
+        if (!getPackageName().endsWith(".pilot")) form.addView(button("Открыть файл подключения", () -> picker(SETUP)));
         status = label("", 14); form.addView(status);
+    }
+    private void share(String value) {
+        Intent send=new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,value);
+        startActivity(Intent.createChooser(send,"Передать лично"));
+    }
+    private void paste() {
+        EditText link=new EditText(this);
+        link.setHint("spora://pilot/v1#…");
+        new AlertDialog.Builder(this).setTitle("Открыть ссылку Spora").setView(link)
+            .setNegativeButton("Отмена",null).setPositiveButton("Открыть",(d,w)->{
+                openLink(link.getText().toString().trim());
+            }).show();
+    }
+    private void openLink(String text) {
+                try {
+                    JSONObject packet=PilotLinks.decode(text);
+                    switch(packet.getString("format")) {
+                        case "spora-ticket-1":
+                            job(()->Engine.call(this,Engine.command("activate").put("ticket",packet)), ok->note("Участие активировано. Теперь создайте приглашение."),null);break;
+                        case "spora-contact-1": fingerprint(packet);break;
+                        case "spora-android-1": if(getPackageName().endsWith(".pilot")) throw new IllegalArgumentException("Для пилота нужна личная ссылка участия"); confirm(packet);break;
+                        default: throw new IllegalArgumentException("Неизвестный тип ссылки");
+                    }
+                } catch(Exception e){error(e);}
+    }
+    private void fingerprint(JSONObject packet) {
+        EditText input=new EditText(this);input.setSingleLine(true);input.setHint("Отпечаток собеседника");
+        new AlertDialog.Builder(this).setTitle("Проверить собеседника").setMessage("Введите отпечаток, который собеседник подтвердил по независимому каналу.").setView(input)
+            .setNegativeButton("Отмена",null).setPositiveButton("Продолжить",(d,w)->{
+                String fingerprint=input.getText().toString().trim();
+                note("Проверяю приглашение и связь с реле…");
+                job(()->Engine.call(this,Engine.command(packet==null?"offer":"accept").put("expected",fingerprint).put("packet",packet)),
+                    result->{if(packet==null) share(PilotLinks.encode(result)); else { chat(); job(()->call("contact-link"),r->share(PilotLinks.encode(r)),null); }},null);
+            }).show();
+    }
+    private void support(int which) {
+        if(which==0) sync();
+        if(which==1) job(()->call("retry"),r->{render(r);note("Доставка возобновлена");},null);
+        if(which==2) job(()->call("contact-link"),r->share(PilotLinks.encode(r)),null);
+        if(which==3) picker(REPLY);
+        if(which==4) job(()->call("diagnostics"),r->share(r.toString()),null);
+        if(which==5) new AlertDialog.Builder(this).setTitle("Удалить профиль с телефона?")
+            .setMessage("История и ключи будут удалены. Для нового подключения понадобится новое приглашение. Для отзыва доступа сообщите оператору номер участия.")
+            .setNegativeButton("Отмена",null).setPositiveButton("Удалить данные",(d,w)->getSystemService(android.app.ActivityManager.class).clearApplicationUserData()).show();
     }
     private void picker(int kind) {
         Intent i = new Intent(kind == SETUP ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_CREATE_DOCUMENT);
@@ -164,9 +219,9 @@ public final class ChatActivity extends Activity {
     }
     private void confirm(JSONObject setup) {
         EditText expected = new EditText(this);
-        expected.setSingleLine(true); expected.setHint("Отпечаток Боба");
+        expected.setSingleLine(true); expected.setHint("Отпечаток собеседника");
         expected.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        new AlertDialog.Builder(this).setTitle("Проверить Боба")
+        new AlertDialog.Builder(this).setTitle("Проверить собеседника")
             .setMessage("Введите отпечаток, который Боб передал вам по отдельному доверенному каналу.")
             .setView(expected).setNegativeButton("Отмена", null)
             .setPositiveButton("Подключить", (d,w) -> {
@@ -178,12 +233,13 @@ public final class ChatActivity extends Activity {
     }
 
     private void chat() {
+        DeliveryJob.schedule(this);
+        if(android.os.Build.VERSION.SDK_INT>=33 && !getPreferences(0).getBoolean("asked",false)){getPreferences(0).edit().putBoolean("asked",true).apply();requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},73);}
         paired = true; root.removeAllViews(); previousRows = "";
         LinearLayout top = new LinearLayout(this); top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(title("Боб"), new LinearLayout.LayoutParams(0,-2,1));
+        top.addView(title("Переписка"), new LinearLayout.LayoutParams(0,-2,1));
         top.addView(button("⋮", () -> {
-            new AlertDialog.Builder(this).setItems(new String[]{"Обновить переписку", "Сохранить ответное приглашение", "Сохранить идентификатор"},
-                (d,which) -> { if (which == 0) sync(); else picker(which == 1 ? REPLY : IDENTITY); }).show();
+            new AlertDialog.Builder(this).setItems(new String[]{"Обновить","Возобновить доставку","Поделиться приглашением","Сохранить ответ для оператора","Отправить диагностику","Удалить профиль"},(d,which)->support(which)).show();
         }));
         root.addView(top);
         status = label("", 13); root.addView(status);
@@ -217,13 +273,14 @@ public final class ChatActivity extends Activity {
         syncing = true;
         job(() -> call("sync"), result -> {
             render(result);
-            note("Последняя проверка · " + android.text.format.DateFormat.getTimeFormat(this).format(new java.util.Date()));
+            if(result.optInt("attention")>0) note("Доставка требует проверки · меню → Возобновить доставку");
+            else note("Последняя проверка · " + android.text.format.DateFormat.getTimeFormat(this).format(new java.util.Date()));
         }, () -> syncing = false);
     }
     private String stage(JSONObject row) {
         switch (row.optString("stage")) {
             case "received": return "Получено";
-            case "device_processed": return "Устройство Боба подтвердило";
+            case "device_processed": return "Собеседник подтвердил получение";
             case "relay_stored": return "Сохранено на реле · " + row.optInt("stored") + "/" + row.optInt("routes");
             case "queued": return "В очереди на отправку";
             case "attention": return "Доставка требует проверки";
@@ -241,6 +298,8 @@ public final class ChatActivity extends Activity {
         for (int i=0; i<rows.length(); i++) {
             JSONObject r = rows.getJSONObject(i);
             boolean mine = r.getBoolean("outgoing");
+            if (!mine && visible) getSharedPreferences("delivery", MODE_PRIVATE).edit()
+                .putString("latest", r.getString("id")).apply();
             LinearLayout bubble = column(); GradientDrawable bg = new GradientDrawable();
             bg.setColor(mine ? 0xffd5ecdf : Color.WHITE); bg.setCornerRadius(dp(14));
             bubble.setBackground(bg); bubble.setPadding(dp(12),dp(6),dp(12),dp(6));
