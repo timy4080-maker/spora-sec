@@ -43,6 +43,7 @@ pub extern "system" fn Java_org_spora_sec_Engine_nativeCall(
                     "invalid pilot ticket" | "wrong pilot relays" => "INVALID_TICKET",
                     "wrong conversation" => "WRONG_CONVERSATION",
                     "open your activation link first" => "ACTIVATE_FIRST",
+                    "invitation expired" => "INVITE_EXPIRED",
                     _ => "CLIENT_ERROR",
                 }
                 .to_owned(),

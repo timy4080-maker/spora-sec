@@ -91,6 +91,7 @@ final class Engine {
                 case "INVALID_TICKET": message = "Неверная ссылка участия"; break;
                 case "WRONG_CONVERSATION": message = "Приглашение относится к другой переписке"; break;
                 case "ACTIVATE_FIRST": message = "Сначала откройте свою ссылку участия"; break;
+                case "INVITE_EXPIRED": message = "Приглашение просрочено. Попросите оператора выдать новые ссылки"; break;
                 default: message = "Проверьте профиль и подключение"; code = "CLIENT_ERROR";
             }
             throw new IllegalStateException(message + " (" + code + ")");

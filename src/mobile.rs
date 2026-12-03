@@ -11,6 +11,7 @@ use std::{collections::BTreeSet, fs, path::Path};
 use zeroize::Zeroizing;
 
 const CONTACT: &[u8] = b"spora/android/contact/v1";
+const PILOT_OFFER: &[u8] = b"spora/android/pilot-offer/v1";
 
 use crate::model::Reservation;
 #[derive(Deserialize)]
@@ -34,6 +35,8 @@ struct Contact {
     peer: String,
     ca_pem: String,
     reply: Invitation,
+    #[serde(default)]
+    reply_to: Option<String>,
 }
 
 fn sync_dir(dir: &Path) -> Result<()> {
@@ -54,7 +57,9 @@ fn profile(root: &Path, key: &Zeroizing<[u8; 32]>) -> Result<Client> {
     let dir = root.join("profile");
     if !dir.try_exists()? {
         ensure!(
-            !root.join("contact").try_exists()? && !root.join("pilot-ticket").try_exists()?,
+            !root.join("contact").try_exists()?
+                && !root.join("pilot-ticket").try_exists()?
+                && !root.join("pilot-offer").try_exists()?,
             "existing profile missing"
         );
         let tmp = root.join(format!("initializing-{}", new_id()));
@@ -80,8 +85,21 @@ fn provision(
     inv: Option<&Invitation>,
 ) -> Result<Vec<String>> {
     let mut ids = Vec::new();
+    let queues = c.queues()?;
     for relay in relays {
-        let service = transport.service_id(&relay.endpoint)?;
+        // A reserved queue already bound over verified TLS can be reused while a Relay is down.
+        // use_reservation checks that the saved tokens and generation still match.
+        let known = relay.reservation.as_ref().and_then(|q| {
+            queues.iter().find(|saved| {
+                saved["queue_id"] == q.id
+                    && saved["generation"] == q.generation
+                    && saved["endpoint"] == relay.endpoint
+            })
+        });
+        let service = match known {
+            Some(saved) => field(saved, "service_id")?.to_owned(),
+            None => transport.service_id(&relay.endpoint)?,
+        };
         if let Some(inv) = inv {
             ensure!(
                 inv.body
@@ -95,7 +113,6 @@ fn provision(
             ids.push(c.use_reservation(&service, &relay.endpoint, q)?);
             continue;
         }
-        let queues = c.queues()?;
         let existing = queues
             .iter()
             .find(|q| q["endpoint"] == relay.endpoint && q["service_id"] == service);
@@ -185,7 +202,13 @@ fn setup_binding(value: &Value) -> Result<String> {
         spora_core::digest(&encoder.into_writer())
     ))
 }
-fn pair(c: &mut Client, root: &Path, key: &[u8; 32], cmd: &Value) -> Result<Value> {
+fn pair(
+    c: &mut Client,
+    root: &Path,
+    key: &[u8; 32],
+    cmd: &Value,
+    reply_needed: bool,
+) -> Result<Value> {
     let setup: Setup = serde_json::from_value(cmd["setup"].clone())?;
     let inv = &setup.invitation;
     ensure!(
@@ -201,6 +224,7 @@ fn pair(c: &mut Client, root: &Path, key: &[u8; 32], cmd: &Value) -> Result<Valu
         inv.body.device.fingerprint() == expected,
         "peer fingerprint mismatch"
     );
+    ensure!(inv.body.expires_ms > now_ms(), "invitation expired");
     let signed: BTreeSet<_> = inv
         .body
         .routes
@@ -245,25 +269,36 @@ fn pair(c: &mut Client, root: &Path, key: &[u8; 32], cmd: &Value) -> Result<Valu
         peer,
         ca_pem: setup.ca_pem,
         reply,
+        reply_to: reply_needed.then(|| inv.body.invitation_id.clone()),
     };
     let plain = Zeroizing::new(serde_json::to_vec(&contact)?);
     publish(root, "contact", &vault::seal(key, CONTACT, &plain)?)?;
-    Ok(json!({ "paired":true }))
+    Ok(json!({"paired":true,"reply_needed":reply_needed}))
 }
 
 pub(super) fn execute(root: &Path, key: Zeroizing<[u8; 32]>, cmd: Value) -> Result<Value> {
     let mut client = profile(root, &key)?;
     let op = field(&cmd, "op")?;
     let path = root.join("contact");
+    let offer_file = root.join("pilot-offer");
+    let ticket_file = root.join("pilot-ticket");
     if op == "identity" {
         let device = client.device()?;
+        let paired = path.try_exists()?;
+        let reply_needed = if paired {
+            let contact: Contact =
+                serde_json::from_slice(&vault::unseal(&key, CONTACT, &fs::read(&path)?)?)?;
+            contact.reply_to.is_some()
+        } else {
+            false
+        };
         return Ok(
-            json!({"device":device,"fingerprint":device.fingerprint(),"paired":path.try_exists()?}),
+            json!({"device":device,"fingerprint":device.fingerprint(),"paired":paired,
+            "active":ticket_file.try_exists()?,"offer_ready":offer_file.try_exists()?,"reply_needed":reply_needed}),
         );
     }
-    if op == "activate" || op == "offer" || op == "accept" {
+    if matches!(op, "activate" | "offer" | "accept" | "offer-link") {
         ensure!(!path.try_exists()?, "contact already connected");
-        let file = root.join("pilot-ticket");
         let aad = b"spora/pilot-ticket/v1";
         if op == "activate" {
             let ticket = &cmd["ticket"];
@@ -272,9 +307,9 @@ pub(super) fn execute(root: &Path, key: Zeroizing<[u8; 32]>, cmd: Value) -> Resu
                 ticket["fingerprint"] == client.device()?.fingerprint(),
                 "activation belongs to another device"
             );
-            if file.try_exists()? {
+            if ticket_file.try_exists()? {
                 let previous: Value =
-                    serde_json::from_slice(&vault::unseal(&key, aad, &fs::read(&file)?)?)?;
+                    serde_json::from_slice(&vault::unseal(&key, aad, &fs::read(&ticket_file)?)?)?;
                 ensure!(previous == *ticket, "another ticket is already active");
             } else {
                 publish(
@@ -288,10 +323,27 @@ pub(super) fn execute(root: &Path, key: Zeroizing<[u8; 32]>, cmd: Value) -> Resu
         let ticket: Value = serde_json::from_slice(&vault::unseal(
             &key,
             aad,
-            &fs::read(file).context("open your activation link first")?,
+            &fs::read(ticket_file).context("open your activation link first")?,
         )?)?;
         let relays = pilot_ticket(&ticket)?;
         let ca = include_str!("../android/pilot-ca.pem");
+        let conversation = field(&ticket, "conversation")?;
+        // A saved offer has already committed its prekeys and queue bindings.
+        // Sharing it again can be done without reaching a Relay.
+        let saved_offer: Option<Invitation> = if offer_file.try_exists()? {
+            Some(serde_json::from_slice(&vault::unseal(
+                &key,
+                PILOT_OFFER,
+                &fs::read(&offer_file)?,
+            )?)?)
+        } else {
+            None
+        };
+        if op == "offer-link" {
+            let saved = saved_offer.context("create an invitation first")?;
+            ensure!(saved.body.expires_ms > now_ms(), "invitation expired");
+            return Ok(contact_packet(conversation, saved));
+        }
         let expected = field(&cmd, "expected")?;
         ensure!(
             expected.len() == 64
@@ -299,8 +351,17 @@ pub(super) fn execute(root: &Path, key: Zeroizing<[u8; 32]>, cmd: Value) -> Resu
                 && expected != client.device()?.fingerprint(),
             "invalid peer fingerprint"
         );
-        let conversation = field(&ticket, "conversation")?;
+        if let Some(offer) = &saved_offer {
+            ensure!(
+                offer.body.recipient_fingerprint == expected,
+                "peer fingerprint mismatch"
+            );
+        }
         if op == "offer" {
+            if let Some(saved) = saved_offer {
+                ensure!(saved.body.expires_ms > now_ms(), "invitation expired");
+                return Ok(contact_packet(conversation, saved));
+            }
             let ids = provision(
                 &mut client,
                 &HttpTransport::from_pem(Some(ca.as_bytes()))?,
@@ -308,9 +369,14 @@ pub(super) fn execute(root: &Path, key: Zeroizing<[u8; 32]>, cmd: Value) -> Resu
                 None,
             )?;
             let invitation = client.invite_routes(conversation, expected, now_ms(), &ids)?;
-            return Ok(
-                json!({"format":"spora-contact-1","conversation":conversation,"invitation":invitation}),
-            );
+            ensure!(invitation.body.expires_ms > now_ms(), "invitation expired");
+            let plain = Zeroizing::new(serde_json::to_vec(&invitation)?);
+            publish(
+                root,
+                "pilot-offer",
+                &vault::seal(&key, PILOT_OFFER, &plain)?,
+            )?;
+            return Ok(contact_packet(conversation, invitation));
         }
         ensure!(
             cmd["packet"]["format"] == "spora-contact-1"
@@ -323,6 +389,7 @@ pub(super) fn execute(root: &Path, key: Zeroizing<[u8; 32]>, cmd: Value) -> Resu
             root,
             &key,
             &json!({"setup":setup,"expected":expected}),
+            needs_reply(&cmd["packet"], saved_offer.as_ref()),
         );
     }
     if op == "contact-link" {
@@ -333,13 +400,19 @@ pub(super) fn execute(root: &Path, key: Zeroizing<[u8; 32]>, cmd: Value) -> Resu
             b"spora/pilot-ticket/v1",
             &fs::read(root.join("pilot-ticket"))?,
         )?)?;
-        return Ok(
-            json!({"format":"spora-contact-1","conversation":ticket["conversation"],"invitation":contact.reply}),
+        ensure!(
+            contact.reply.body.expires_ms > now_ms(),
+            "invitation expired"
         );
+        let mut packet = contact_packet(field(&ticket, "conversation")?, contact.reply);
+        if let Some(reply_to) = contact.reply_to {
+            packet["reply_to"] = json!(reply_to);
+        }
+        return Ok(packet);
     }
     if op == "pair" {
         ensure!(!path.try_exists()?, "contact already connected");
-        return pair(&mut client, root, &key, &cmd);
+        return pair(&mut client, root, &key, &cmd, false);
     }
     let bytes = vault::unseal(
         &key,
@@ -373,6 +446,16 @@ pub(super) fn execute(root: &Path, key: Zeroizing<[u8; 32]>, cmd: Value) -> Resu
     }
 }
 
+fn contact_packet(conversation: &str, invitation: Invitation) -> Value {
+    json!({"format":"spora-contact-1","conversation":conversation,"invitation":invitation})
+}
+
+fn needs_reply(packet: &Value, offer: Option<&Invitation>) -> bool {
+    // The marker only controls the onboarding screen. The signed invitation,
+    // recipient and independently verified fingerprint are checked by pair().
+    !offer.is_some_and(|saved| packet["reply_to"] == saved.body.invitation_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +484,84 @@ mod tests {
         assert_eq!(first["paired"], false);
         assert!(execute(root.path(), Zeroizing::new(vault::random()), identity()).is_err());
         assert_eq!(execute(root.path(), key, identity()).unwrap(), first);
+    }
+
+    #[test]
+    fn pilot_pair_recovers_both_offers_after_reopening_without_network() -> Result<()> {
+        let alice_root = tempfile::tempdir()?;
+        let bob_root = tempfile::tempdir()?;
+        let key = Zeroizing::new(vault::random());
+        let bob_key = Zeroizing::new(vault::random());
+        let alice = |cmd| execute(alice_root.path(), key.clone(), cmd);
+        let bob = |cmd| execute(bob_root.path(), bob_key.clone(), cmd);
+        let identity = || alice(json!({"op":"identity"}));
+        let first = identity()?;
+        assert_eq!(first["active"], false);
+        assert_eq!(first["offer_ready"], false);
+
+        let conversation = new_id();
+        let tickets = |fingerprint: &str| {
+            let relays = ["https://191.217.225.231:19443", "https://64.188.124.160:19443"]
+                .map(|endpoint| json!({"endpoint":endpoint,"reservation":{
+                    "id":new_id(),"generation":new_id(),"read":spora_core::secret(),
+                    "write":spora_core::secret(),"admin_hash":spora_core::digest(&vault::random::<32>())
+                }}));
+            json!({"format":"spora-ticket-1","conversation":conversation,"fingerprint":fingerprint,"relays":relays})
+        };
+        let af = field(&first, "fingerprint")?;
+        let bob_identity = bob(json!({"op":"identity"}))?;
+        let bf = field(&bob_identity, "fingerprint")?;
+        let alice_ticket = tickets(af);
+        let bob_ticket = tickets(bf);
+        assert!(alice(json!({"op":"activate","ticket":bob_ticket})).is_err());
+        assert_eq!(identity()?["active"], false);
+        alice(json!({"op":"activate","ticket":alice_ticket}))?;
+        bob(json!({"op":"activate","ticket":bob_ticket}))?;
+        assert_eq!(identity()?["active"], true);
+
+        // Seed each profile with the queue bindings obtained from the two Relays.
+        let services = [new_id(), new_id()];
+        for (root, key, ticket) in [
+            (&alice_root, &key, &alice_ticket),
+            (&bob_root, &bob_key, &bob_ticket),
+        ] {
+            let mut client = profile(root.path(), key)?;
+            for (relay, service) in pilot_ticket(ticket)?.iter().zip(&services) {
+                client.use_reservation(
+                    service,
+                    &relay.endpoint,
+                    relay.reservation.as_ref().unwrap(),
+                )?;
+            }
+        }
+
+        let offer = alice(json!({"op":"offer","expected":bf}))?;
+        bob(json!({"op":"offer","expected":af}))?;
+        assert_eq!(identity()?["offer_ready"], true);
+        assert_eq!(alice(json!({"op":"offer-link"}))?, offer);
+        assert_eq!(alice(json!({"op":"offer","expected":bf}))?, offer);
+        assert!(alice(json!({"op":"offer","expected":"2".repeat(64)})).is_err());
+        assert!(bob(json!({"op":"accept","expected":"2".repeat(64),"packet":offer})).is_err());
+        assert_eq!(
+            bob(json!({"op":"accept","expected":af,"packet":offer}))?["reply_needed"],
+            true
+        );
+        assert_eq!(bob(json!({"op":"identity"}))?["reply_needed"], true);
+        let reply = bob(json!({"op":"contact-link"}))?;
+        assert_eq!(
+            reply["reply_to"],
+            offer["invitation"]["body"]["invitation_id"]
+        );
+        assert_eq!(
+            alice(json!({"op":"accept","expected":bf,"packet":reply}))?["reply_needed"],
+            false
+        );
+        alice(json!({"op":"send","request":new_id(),"text":"Pilot hello"}))?;
+        assert_eq!(
+            alice(json!({"op":"timeline"}))?["messages"][0]["stage"],
+            "queued"
+        );
+        Ok(())
     }
 
     #[test]
@@ -445,9 +606,13 @@ mod tests {
         alice(json!({"op":"activate","ticket":at}))?;
         bob(json!({"op":"activate","ticket":bt}))?;
         let offer = alice(json!({"op":"offer","expected":bf}))?;
-        bob(json!({"op":"accept","expected":af,"packet":offer}))?;
+        assert_eq!(alice(json!({"op":"offer-link"}))?, offer);
+        let accepted = bob(json!({"op":"accept","expected":af,"packet":offer}))?;
+        assert_eq!(accepted["reply_needed"], true);
+        assert_eq!(bob(json!({"op":"identity"}))?["reply_needed"], true);
         let reply = bob(json!({"op":"contact-link"}))?;
-        alice(json!({"op":"accept","expected":bf,"packet":reply}))?;
+        let accepted = alice(json!({"op":"accept","expected":bf,"packet":reply}))?;
+        assert_eq!(accepted["reply_needed"], false);
         for (send, recv) in [
             (
                 &alice as &dyn Fn(Value) -> Result<Value>,
