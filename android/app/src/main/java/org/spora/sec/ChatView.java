@@ -47,6 +47,7 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -66,16 +67,21 @@ final class ChatView extends LinearLayout {
     private final ImageButton submit, previous, next, jump;
     private final Consumer<Boolean> searchState;
     private final DateFormat timeFormat, dateFormat;
+    private final String aliasKey, fallbackTitle;
+    private final Map<String, String> participants;
     private List<Message> messages = Collections.emptyList();
     private final ArrayList<Integer> matches = new ArrayList<>();
     private Pattern search;
     private int matchIndex = -1;
     private boolean sending, searching;
-    private String latestIncoming = "";
 
-    ChatView(Activity host, Runnable send, Runnable draftChanged, Consumer<View> menu, Consumer<Boolean> searchState) {
+    ChatView(Activity host, String aliasKey, String fallbackTitle, Map<String, String> participants,
+             Runnable back, Runnable send, Runnable draftChanged, Consumer<View> menu, Consumer<Boolean> searchState) {
         super(host);
         this.host = host;
+        this.aliasKey = aliasKey;
+        this.fallbackTitle = fallbackTitle;
+        this.participants = participants;
         this.searchState = searchState;
         timeFormat = android.text.format.DateFormat.getTimeFormat(host);
         dateFormat = android.text.format.DateFormat.getMediumDateFormat(host);
@@ -84,6 +90,7 @@ final class ChatView extends LinearLayout {
         setFocusableInTouchMode(true);
 
         toolbar = bar();
+        toolbar.addView(icon(R.drawable.ic_back, "К списку чатов", INK, view -> back.run()), touch());
         avatar = text("", 17, TEAL);
         avatar.setTypeface(MEDIUM);
         avatar.setGravity(Gravity.CENTER);
@@ -94,9 +101,11 @@ final class ChatView extends LinearLayout {
         contact.setSingleLine(true);
         contact.setEllipsize(TextUtils.TruncateAt.END);
         contact.setPadding(dp(12), dp(12), dp(4), dp(12));
-        contact.setOnClickListener(view -> renameContact());
-        avatar.setContentDescription("Настроить имя собеседника");
-        avatar.setOnClickListener(view -> renameContact());
+        if (aliasKey != null) {
+            contact.setOnClickListener(view -> renameContact());
+            avatar.setContentDescription("Настроить имя собеседника");
+            avatar.setOnClickListener(view -> renameContact());
+        }
         toolbar.addView(contact, new LayoutParams(0, -2, 1));
         toolbar.addView(icon(R.drawable.ic_search, "Поиск по переписке", INK, view -> openSearch()), touch());
         toolbar.addView(icon(R.drawable.ic_more, "Меню переписки", INK, menu::accept), touch());
@@ -201,7 +210,6 @@ final class ChatView extends LinearLayout {
     }
 
     EditText draft() { return draft; }
-    String latestIncoming() { return latestIncoming; }
 
     void setSending(boolean value) {
         sending = value;
@@ -225,13 +233,10 @@ final class ChatView extends LinearLayout {
 
     void setMessages(JSONArray data) throws JSONException {
         ArrayList<Message> incoming = new ArrayList<>(data.length());
-        String latest = "";
         for (int i = 0; i < data.length(); ++i) {
             Message message = Message.parse(data.getJSONObject(i));
             incoming.add(message);
-            if (!message.outgoing()) latest = message.id();
         }
-        latestIncoming = latest;
         if (incoming.equals(messages)) return;
         boolean follow = !searching && atEnd();
         String anchor = firstMessageId();
@@ -347,19 +352,20 @@ final class ChatView extends LinearLayout {
         container.addView(name, new FrameLayout.LayoutParams(-1, -2));
         new AlertDialog.Builder(host).setTitle("Имя собеседника").setView(container)
             .setNegativeButton("Отмена", null).setPositiveButton("Сохранить", (d, w) -> {
-                host.getPreferences(Activity.MODE_PRIVATE).edit().putString("contact_alias", name.getText().toString().trim()).apply();
+                host.getPreferences(Activity.MODE_PRIVATE).edit().putString(aliasKey, name.getText().toString().trim()).apply();
                 updateContact();
             }).show();
     }
 
     private String contactAlias() {
-        return host.getPreferences(Activity.MODE_PRIVATE).getString("contact_alias", "");
+        return aliasKey == null ? "" : host.getPreferences(Activity.MODE_PRIVATE).getString(aliasKey, "");
     }
 
     private void updateContact() {
         String name = contactAlias();
-        contact.setText(name.isEmpty() ? "Переписка" : name);
-        String initial = name.isEmpty() ? "С" : new String(Character.toChars(name.codePointAt(0)));
+        if (name.isEmpty()) name = fallbackTitle;
+        contact.setText(name);
+        String initial = new String(Character.toChars(name.codePointAt(0)));
         avatar.setText(initial.toUpperCase(Locale.ROOT));
     }
 
@@ -483,14 +489,16 @@ final class ChatView extends LinearLayout {
         return drawable;
     }
 
-    private record Message(String id, boolean outgoing, String text, long savedAt, String stage, int stored, int routes) {
+    private record Message(String id, boolean outgoing, String text, long savedAt, String stage, int stored, int routes,
+                           String sender, int processed, int recipients) {
         static Message parse(JSONObject row) throws JSONException {
             return new Message(row.getString("id"), row.getBoolean("outgoing"), row.getString("text"),
-                row.optLong("saved_at_ms", 0), row.getString("stage"), row.optInt("stored"), row.optInt("routes"));
+                row.optLong("saved_at_ms", 0), row.getString("stage"), row.optInt("stored"), row.optInt("routes"),
+                row.optString("sender"), row.optInt("processed"), row.optInt("recipients"));
         }
 
         String delivery() {
-            return switch (stage) {
+            String state = switch (stage) {
                 case "device_processed" -> "Собеседник подтвердил получение";
                 case "relay_stored" -> "Сохранено на реле · " + stored + "/" + routes;
                 case "queued" -> "В очереди на отправку";
@@ -498,6 +506,7 @@ final class ChatView extends LinearLayout {
                 case "expired_unconfirmed" -> "Срок доставки истёк";
                 default -> "Подтверждение отсутствует";
             };
+            return recipients > 1 ? "Подтвердили устройства: " + processed + "/" + recipients + "\n" + state : state;
         }
 
         String mark() {
@@ -527,7 +536,7 @@ final class ChatView extends LinearLayout {
     }
 
     private final class MessageCell extends LinearLayout {
-        private final TextView day, body, meta;
+        private final TextView day, author, body, meta;
         private final LinearLayout bubble;
 
         MessageCell() {
@@ -545,6 +554,9 @@ final class ChatView extends LinearLayout {
             bubble = new LinearLayout(host);
             bubble.setOrientation(VERTICAL);
             bubble.setPadding(dp(12), dp(7), dp(11), dp(5));
+            author = text("", 13, TEAL);
+            author.setTypeface(MEDIUM);
+            bubble.addView(author);
             body = text("", 16, INK);
             body.setMaxWidth(Math.max(dp(120), Math.min(dp(480), getResources().getDisplayMetrics().widthPixels - dp(104))));
             bubble.addView(body, new LayoutParams(-2, -2));
@@ -567,6 +579,8 @@ final class ChatView extends LinearLayout {
             bubbleParams.bottomMargin = dp(3);
             bubble.setLayoutParams(bubbleParams);
             bubble.setBackground(shape(selected ? FOCUS : message.outgoing() ? SENT : SURFACE, 17, message.outgoing() ? 0 : EDGE));
+            author.setVisibility(!message.outgoing() && !participants.isEmpty() ? VISIBLE : GONE);
+            if (author.getVisibility() == VISIBLE) author.setText(participants.getOrDefault(message.sender(), "Участник"));
             body.setText(highlight(message.text()));
             String clock = message.savedAt() > 0 ? time(message.savedAt()) : "";
             String suffix = message.outgoing() ? message.mark() : "";

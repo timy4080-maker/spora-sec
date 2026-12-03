@@ -319,9 +319,26 @@ impl Client {
     /// A per-device view for the chat. No queue capabilities, key material or envelopes.
     pub fn timeline(&self, peer: &str, now: i64) -> Result<Vec<serde_json::Value>> {
         let state = self.load()?.state;
-        ensure!(state.peers.contains_key(peer), "unknown peer device");
+        let conversation = &state
+            .peers
+            .get(peer)
+            .context("unknown peer device")?
+            .conversation;
+        Ok(Self::timeline_rows(&state, conversation, Some(peer), now))
+    }
+
+    fn timeline_rows(
+        state: &State,
+        conversation: &str,
+        peer: Option<&str>,
+        now: i64,
+    ) -> Vec<serde_json::Value> {
         let mut copies = std::collections::BTreeMap::new();
-        for job in state.outbox.values().filter(|job| job.peer == peer) {
+        for job in state
+            .outbox
+            .values()
+            .filter(|job| peer.is_none_or(|peer| job.peer == peer))
+        {
             let (total, stored, attention) = copies
                 .entry(job.message_id.as_str())
                 .or_insert((0, 0, false));
@@ -333,11 +350,14 @@ impl Client {
             .messages
             .values()
             .filter(|m| {
-                if m.outgoing {
-                    m.recipients.iter().any(|id| id == peer)
-                } else {
-                    m.operation.sender_device == peer
-                }
+                m.operation.conversation_id == conversation
+                    && peer.is_none_or(|peer| {
+                        if m.outgoing {
+                            m.recipients.iter().any(|id| id == peer)
+                        } else {
+                            m.operation.sender_device == peer
+                        }
+                    })
             })
             .collect();
         messages.sort_by_key(|m| {
@@ -347,7 +367,7 @@ impl Client {
                 &m.operation.message_id,
             )
         });
-        Ok(messages
+        messages
             .into_iter()
             .filter_map(|m| {
                 let op = &m.operation;
@@ -360,7 +380,7 @@ impl Client {
                     .unwrap_or_default();
                 let stage = if !m.outgoing {
                     "received"
-                } else if m.processed_by.contains(peer) {
+                } else if peer.map_or_else(|| m.recipients.iter().all(|id| m.processed_by.contains(id)), |peer| m.processed_by.contains(peer)) {
                     "device_processed"
                 } else if op.deliver_before_ms <= now {
                     "expired_unconfirmed"
@@ -376,10 +396,210 @@ impl Client {
                 Some(
                     serde_json::json!({"id":op.message_id,"outgoing":m.outgoing,"text":text,
                 "stage":stage,"routes":total,"stored":stored,"attention":attention,
-                "saved_at_ms":m.saved_at_ms}),
+                "saved_at_ms":m.saved_at_ms,"sender":op.sender_device,"processed":m.processed_by.len(),
+                "recipients":m.recipients.len()}),
                 )
             })
-            .collect())
+            .collect()
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn chat_rows(&self, id: &str, now: i64) -> Result<Vec<serde_json::Value>> {
+        let state = self.load()?.state;
+        if state.groups.contains_key(id) {
+            Ok(Self::timeline_rows(&state, id, None, now))
+        } else {
+            let conversation = &state
+                .peers
+                .get(id)
+                .context("unknown peer device")?
+                .conversation;
+            Ok(Self::timeline_rows(&state, conversation, Some(id), now))
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn conversations(&self) -> Result<serde_json::Value> {
+        let prepared = self.load()?;
+        let state = prepared.state;
+        let mut chats: std::collections::BTreeMap<_, _> = state.peers.iter().map(|(id, peer)| {
+                (id.clone(), serde_json::json!({"id":id,"group":false,"fingerprint":peer.invitation.body.device.fingerprint(),
+                    "reply_available":state.invitations.get(&peer.conversation).is_some_and(|inv| inv.body.expires_ms > spora_core::now_ms())}))
+        }).chain(state.groups.values().map(|group| {
+            (group.id.clone(), serde_json::json!({"id":group.id,"group":true,"title":group.title,"members":group.members}))
+        })).collect();
+        let mut latest = None;
+        for message in state.messages.values() {
+            let op = &message.operation;
+            let is_group = state.groups.contains_key(&op.conversation_id);
+            let id = if is_group {
+                &op.conversation_id
+            } else if message.outgoing {
+                let Some(peer) = message.recipients.first() else {
+                    continue;
+                };
+                peer
+            } else {
+                &op.sender_device
+            };
+            if let Some(chat) = chats.get_mut(id)
+                && let Content::Text(text) = &op.content
+            {
+                let time = message.saved_at_ms.unwrap_or(0);
+                if chat["time"].as_i64().is_none_or(|old| time >= old) {
+                    chat["time"] = serde_json::json!(time);
+                    chat["preview"] = serde_json::json!(text.chars().take(120).collect::<String>());
+                }
+                if !message.outgoing && latest.is_none_or(|(last, _)| time >= last) {
+                    latest = Some((time, &op.message_id));
+                }
+            }
+        }
+        let mut chats: Vec<_> = chats.into_values().collect();
+        chats.sort_by_key(|chat| std::cmp::Reverse(chat["time"].as_i64().unwrap_or(0)));
+        Ok(
+            serde_json::json!({"chats":chats,"latest_incoming":latest.map(|(_, id)| id),"revision":prepared.revision}),
+        )
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn create_group(
+        &mut self,
+        title: &str,
+        members: &BTreeSet<String>,
+    ) -> Result<crate::groups::Group> {
+        self.mutate(ADMISSION_LIMIT, |state| state.create_group(title, members))
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn add_group(&mut self, group: &crate::groups::Group) -> Result<()> {
+        self.mutate(ADMISSION_LIMIT, |state| state.add_group(group))
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn group(&self, id: &str) -> Result<crate::groups::Group> {
+        self.load()?
+            .state
+            .groups
+            .remove(id)
+            .context("unknown group")
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn check_invitation(
+        &self,
+        inv: &Invitation,
+        expected: &str,
+        conversation: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.load()?
+            .state
+            .import(inv.clone(), expected, conversation, now)?;
+        Ok(())
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn issued_offer(&self, expected: &str, conversation: &str) -> Result<bool> {
+        Ok(self.load()?.state.invitations.values().any(|inv| {
+            inv.body.invitation_id == conversation && inv.body.recipient_fingerprint == expected
+        }))
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn sign_mobile_invitation(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        use libsignal_protocol::IdentityKeyPair;
+        let state = self.load()?.state;
+        let identity = IdentityKeyPair::try_from(state.crypto.identity.pair.as_slice())?;
+        Ok(identity
+            .private_key()
+            .calculate_signature(bytes, &mut vault::os_rng())?
+            .to_vec())
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn mobile_offer(
+        &mut self,
+        expected: &str,
+        now: i64,
+        queues: &[String],
+    ) -> Result<Invitation> {
+        self.mutate(ADMISSION_LIMIT, |state| {
+            if let Some(invitation) = state
+                .mobile_offers
+                .get(expected)
+                .and_then(|id| state.invitations.get(id))
+                && invitation.body.expires_ms > now
+            {
+                return Ok(invitation.clone());
+            }
+            state.mobile_offers.retain(|_, id| {
+                state
+                    .invitations
+                    .get(id)
+                    .is_some_and(|inv| inv.body.expires_ms > now)
+            });
+            ensure!(
+                state.mobile_offers.len() < 64,
+                "too many pending invitations"
+            );
+            let request = new_id();
+            let invitation = state.invite_routes(&request, expected, now, queues)?;
+            state.mobile_offers.insert(expected.into(), request);
+            Ok(invitation)
+        })
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn mobile_reply(&self, peer: &str, now: i64) -> Result<(String, Invitation)> {
+        let state = self.load()?.state;
+        let conversation = &state
+            .peers
+            .get(peer)
+            .context("unknown peer device")?
+            .conversation;
+        let invitation = state
+            .invitations
+            .get(conversation)
+            .context("no reply invitation")?;
+        ensure!(invitation.body.expires_ms > now, "invitation expired");
+        Ok((conversation.clone(), invitation.clone()))
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn install_mobile_access(&mut self, codes: &[serde_json::Value]) -> Result<usize> {
+        self.mutate(ADMISSION_LIMIT, |state| {
+            for packet in codes {
+                let bytes = Zeroizing::new(serde_json::to_vec(packet)?);
+                state
+                    .mobile_access
+                    .entry(digest(&bytes))
+                    .or_insert_with(|| MobileAccess {
+                        packet: packet.clone(),
+                        recipient: None,
+                    });
+            }
+            ensure!(
+                state.mobile_access.len() <= 64,
+                "access code limit exceeded"
+            );
+            Ok(state
+                .mobile_access
+                .values()
+                .filter(|code| code.recipient.is_none())
+                .count())
+        })
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn assign_mobile_access(&mut self, expected: &str) -> Result<serde_json::Value> {
+        self.modify(|state| {
+            if let Some(code) = state
+                .mobile_access
+                .values()
+                .find(|code| code.recipient.as_deref() == Some(expected))
+            {
+                return Ok(code.packet.clone());
+            }
+            let code = state
+                .mobile_access
+                .values_mut()
+                .find(|code| code.recipient.is_none())
+                .context("access pool empty")?;
+            code.recipient = Some(expected.into());
+            Ok(code.packet.clone())
+        })
     }
     pub fn messages(&self) -> Result<Vec<LocalMessage>> {
         Ok(self.load()?.state.messages.into_values().collect())
@@ -388,19 +608,55 @@ impl Client {
         Ok(self.load()?.state.outbox.into_values().collect())
     }
     #[cfg(any(target_os = "android", test))]
-    pub(crate) fn mobile_draft(&self) -> Result<Option<MobileDraft>> {
-        Ok(self.load()?.state.mobile_draft)
+    pub(crate) fn mobile_draft(
+        &self,
+        chat: Option<&str>,
+        legacy: Option<&str>,
+    ) -> Result<Option<MobileDraft>> {
+        let mut state = self.load()?.state;
+        Ok(match chat {
+            Some(id) => state.mobile_drafts.remove(id).or_else(|| {
+                if Some(id) == legacy {
+                    state.mobile_draft
+                } else {
+                    None
+                }
+            }),
+            None => state.mobile_draft,
+        })
     }
     #[cfg(any(target_os = "android", test))]
-    pub(crate) fn save_mobile_draft(&mut self, request: &str, text: &str) -> Result<()> {
+    pub(crate) fn save_mobile_draft(
+        &mut self,
+        request: &str,
+        text: &str,
+        chat: Option<&str>,
+        legacy: Option<&str>,
+    ) -> Result<()> {
         ensure!(valid_id(request) && text.len() <= 24_576, "invalid draft");
         self.modify(|state| {
             // An onPause save may arrive just after the same request was committed.
             if !state.requests.contains_key(request) {
-                state.mobile_draft = (!text.is_empty()).then(|| MobileDraft {
+                let draft = (!text.is_empty()).then(|| MobileDraft {
                     request: request.into(),
                     text: text.into(),
                 });
+                if let Some(id) = chat {
+                    ensure!(
+                        state.peers.contains_key(id) || state.groups.contains_key(id),
+                        "unknown conversation"
+                    );
+                    if let Some(draft) = draft {
+                        state.mobile_drafts.insert(id.into(), draft);
+                    } else {
+                        state.mobile_drafts.remove(id);
+                    }
+                    if Some(id) == legacy {
+                        state.mobile_draft = None;
+                    }
+                } else {
+                    state.mobile_draft = draft;
+                }
             }
             Ok(())
         })
@@ -477,6 +733,17 @@ impl Client {
         text: &str,
         now: i64,
     ) -> Result<(Prepared, String)> {
+        self.prepare_send_to(request, peers, text, now, None)
+    }
+
+    fn prepare_send_to(
+        &self,
+        request: &str,
+        peers: &[String],
+        text: &str,
+        now: i64,
+        group_id: Option<&str>,
+    ) -> Result<(Prepared, String)> {
         ensure!(
             valid_id(request)
                 && !text.is_empty()
@@ -492,28 +759,46 @@ impl Client {
             "duplicate recipient device"
         );
         let mut plan = self.load()?;
-        let signature = digest(&serde_json::to_vec(&(&peers, text))?);
+        let signature = digest(&if let Some(group) = group_id {
+            serde_json::to_vec(&(group, &peers, text))?
+        } else {
+            serde_json::to_vec(&(&peers, text))?
+        });
         if let Some((old_sig, id)) = plan.state.requests.get(request) {
             ensure!(*old_sig == signature, "idempotency conflict");
             let id = id.clone();
             return Ok((plan, id));
         }
         plan.limit = ADMISSION_LIMIT;
-        let conversation = plan
-            .state
-            .peers
-            .get(&peers[0])
-            .context("unknown recipient")?
-            .conversation
-            .clone();
-        ensure!(
-            peers.iter().all(|p| plan
+        let conversation = if let Some(id) = group_id {
+            let group = plan.state.groups.get(id).context("unknown group")?;
+            ensure!(
+                group
+                    .members
+                    .iter()
+                    .filter(|member| *member != &plan.state.device.id)
+                    .eq(peers.iter()),
+                "group recipients differ"
+            );
+            id.to_owned()
+        } else {
+            let conversation = plan
                 .state
                 .peers
-                .get(p)
-                .is_some_and(|p| p.conversation == conversation)),
-            "recipient conversations differ"
-        );
+                .get(&peers[0])
+                .context("unknown recipient")?
+                .conversation
+                .clone();
+            ensure!(
+                peers.iter().all(|p| plan
+                    .state
+                    .peers
+                    .get(p)
+                    .is_some_and(|p| p.conversation == conversation)),
+                "recipient conversations differ"
+            );
+            conversation
+        };
         let op = plan
             .state
             .operation(conversation, Content::Text(text.into()), now)?;
@@ -540,6 +825,9 @@ impl Client {
         {
             plan.state.mobile_draft = None;
         }
+        plan.state
+            .mobile_drafts
+            .retain(|_, draft| draft.request != request || draft.text != text);
         Ok((plan, id))
     }
     pub fn send(
@@ -549,8 +837,39 @@ impl Client {
         text: &str,
         now: i64,
     ) -> Result<String> {
+        self.send_to(request, peers, text, now, None)
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn send_chat(
+        &mut self,
+        request: &str,
+        chat: &str,
+        text: &str,
+        now: i64,
+    ) -> Result<String> {
+        let state = self.load()?.state;
+        if let Some(group) = state.groups.get(chat) {
+            let peers = group
+                .members
+                .iter()
+                .filter(|id| *id != &state.device.id)
+                .cloned()
+                .collect::<Vec<_>>();
+            self.send_to(request, &peers, text, now, Some(chat))
+        } else {
+            self.send(request, &[chat.to_owned()], text, now)
+        }
+    }
+    fn send_to(
+        &mut self,
+        request: &str,
+        peers: &[String],
+        text: &str,
+        now: i64,
+        group: Option<&str>,
+    ) -> Result<String> {
         for _ in 0..8 {
-            let (plan, id) = self.prepare_send(request, peers, text, now)?;
+            let (plan, id) = self.prepare_send_to(request, peers, text, now, group)?;
             match self.commit(plan) {
                 Ok(()) => return Ok(id),
                 Err(e)
@@ -809,7 +1128,11 @@ impl Client {
                 let trusted = &s.peers[&peer];
                 if op.sender_device != peer
                     || op.device_generation != trusted.invitation.body.device.generation
-                    || op.conversation_id != trusted.conversation
+                    || (op.conversation_id != trusted.conversation
+                        && !s
+                            .groups
+                            .get(&op.conversation_id)
+                            .is_some_and(|group| group.members.contains(&peer)))
                     || now > op.deliver_before_ms.saturating_add(30_000)
                 {
                     s.inbox.get_mut(&key).unwrap().status = "rejected".into();

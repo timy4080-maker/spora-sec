@@ -180,6 +180,10 @@ impl State {
             "invalid IDs"
         );
         ensure!(
+            !self.groups.contains_key(conversation) && !self.groups.contains_key(&b.device.id),
+            "direct conversation conflicts with a group"
+        );
+        ensure!(
             b.device.fingerprint() == expected
                 && b.recipient_fingerprint == self.device.fingerprint(),
             "fingerprint/device binding mismatch"

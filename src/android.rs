@@ -44,6 +44,12 @@ pub extern "system" fn Java_org_spora_sec_Engine_nativeCall(
                     "wrong conversation" => "WRONG_CONVERSATION",
                     "open your activation link first" => "ACTIVATE_FIRST",
                     "invitation expired" => "INVITE_EXPIRED",
+                    "access pool empty" => "ACCESS_POOL_EMPTY",
+                    "connect all group contacts first" => "GROUP_CONTACTS",
+                    "access code required" | "receiving queues required" => "ACCESS_REQUIRED",
+                    "invalid access code" | "another access code is already bound" => {
+                        "INVALID_ACCESS"
+                    }
                     _ => "CLIENT_ERROR",
                 }
                 .to_owned(),

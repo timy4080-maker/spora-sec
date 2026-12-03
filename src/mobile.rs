@@ -12,6 +12,11 @@ use zeroize::Zeroizing;
 
 const CONTACT: &[u8] = b"spora/android/contact/v1";
 const PILOT_OFFER: &[u8] = b"spora/android/pilot-offer/v1";
+const PILOT_CA: &str = include_str!("../android/pilot-ca.pem");
+const PILOT_ENDPOINTS: [&str; 2] = [
+    "https://191.217.225.231:19443",
+    "https://64.188.124.160:19443",
+];
 
 use crate::model::Reservation;
 #[derive(Deserialize)]
@@ -59,7 +64,8 @@ fn profile(root: &Path, key: &Zeroizing<[u8; 32]>) -> Result<Client> {
         ensure!(
             !root.join("contact").try_exists()?
                 && !root.join("pilot-ticket").try_exists()?
-                && !root.join("pilot-offer").try_exists()?,
+                && !root.join("pilot-offer").try_exists()?
+                && !root.join("enrollment").try_exists()?,
             "existing profile missing"
         );
         let tmp = root.join(format!("initializing-{}", new_id()));
@@ -84,6 +90,22 @@ fn provision(
     relays: &[Relay],
     inv: Option<&Invitation>,
 ) -> Result<Vec<String>> {
+    provision_with(
+        c,
+        relays,
+        inv,
+        |endpoint| Ok(transport.service_id(endpoint)?),
+        |endpoint, token, queue| Ok(transport.provision(endpoint, token, queue)?),
+    )
+}
+
+fn provision_with(
+    c: &mut Client,
+    relays: &[Relay],
+    inv: Option<&Invitation>,
+    identify: impl Fn(&str) -> Result<String>,
+    create: impl Fn(&str, &str, &spora_core::QueueCreate) -> Result<()>,
+) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     let queues = c.queues()?;
     for relay in relays {
@@ -98,7 +120,7 @@ fn provision(
         });
         let service = match known {
             Some(saved) => field(saved, "service_id")?.to_owned(),
-            None => transport.service_id(&relay.endpoint)?,
+            None => identify(&relay.endpoint)?,
         };
         if let Some(inv) = inv {
             ensure!(
@@ -120,7 +142,7 @@ fn provision(
             Some(q) => field(q, "queue_id")?.to_owned(),
             None => c.add_source(&service, &relay.endpoint)?,
         };
-        transport.provision(
+        create(
             &relay.endpoint,
             relay
                 .token
@@ -145,11 +167,7 @@ fn pilot_ticket(ticket: &Value) -> Result<Vec<Relay>> {
             .iter()
             .all(|r| r.reservation.is_some() && r.token.is_none())
             && relays.len() == 2
-            && endpoints
-                == BTreeSet::from([
-                    "https://191.217.225.231:19443",
-                    "https://64.188.124.160:19443"
-                ]),
+            && endpoints == BTreeSet::from(PILOT_ENDPOINTS),
         "wrong pilot relays"
     );
     Ok(relays)
@@ -282,19 +300,29 @@ pub(super) fn execute(root: &Path, key: Zeroizing<[u8; 32]>, cmd: Value) -> Resu
     let path = root.join("contact");
     let offer_file = root.join("pilot-offer");
     let ticket_file = root.join("pilot-ticket");
+    let legacy: Option<Contact> = if path.try_exists()? {
+        Some(serde_json::from_slice(&vault::unseal(
+            &key,
+            CONTACT,
+            &fs::read(&path)?,
+        )?)?)
+    } else {
+        None
+    };
     if op == "identity" {
         let device = client.device()?;
-        let paired = path.try_exists()?;
-        let reply_needed = if paired {
-            let contact: Contact =
-                serde_json::from_slice(&vault::unseal(&key, CONTACT, &fs::read(&path)?)?)?;
-            contact.reply_to.is_some()
-        } else {
-            false
-        };
+        let chats = client.conversations()?;
+        let paired = chats["chats"]
+            .as_array()
+            .is_some_and(|chats| !chats.is_empty())
+            && (legacy.is_some() || !root.join("setup-id").try_exists()?);
+        let reply_needed = legacy
+            .as_ref()
+            .is_some_and(|contact| contact.reply_to.is_some());
         return Ok(
             json!({"device":device,"fingerprint":device.fingerprint(),"paired":paired,
-            "active":ticket_file.try_exists()?,"offer_ready":offer_file.try_exists()?,"reply_needed":reply_needed}),
+            "active":ticket_file.try_exists()?,"offer_ready":offer_file.try_exists()?,"reply_needed":reply_needed,
+            "legacy_peer":legacy.as_ref().map(|contact| &contact.peer),"self_ready": !pilot_sources(&client)?.is_empty()}),
         );
     }
     if matches!(op, "activate" | "offer" | "accept" | "offer-link") {
@@ -326,7 +354,7 @@ pub(super) fn execute(root: &Path, key: Zeroizing<[u8; 32]>, cmd: Value) -> Resu
             &fs::read(ticket_file).context("open your activation link first")?,
         )?)?;
         let relays = pilot_ticket(&ticket)?;
-        let ca = include_str!("../android/pilot-ca.pem");
+        let ca = PILOT_CA;
         let conversation = field(&ticket, "conversation")?;
         // A saved offer has already committed its prekeys and queue bindings.
         // Sharing it again can be done without reaching a Relay.
@@ -414,21 +442,70 @@ pub(super) fn execute(root: &Path, key: Zeroizing<[u8; 32]>, cmd: Value) -> Resu
         ensure!(!path.try_exists()?, "contact already connected");
         return pair(&mut client, root, &key, &cmd, false);
     }
-    let bytes = vault::unseal(
-        &key,
-        CONTACT,
-        &fs::read(path).context("connect a contact first")?,
-    )?;
-    let contact: Contact = serde_json::from_slice(&bytes)?;
+    let legacy_id = legacy.as_ref().map(|contact| contact.peer.as_str());
+    let chat = cmd.get("chat").and_then(Value::as_str);
     match op {
-        "reply" => Ok(serde_json::to_value(contact.reply)?),
-        "draft" => Ok(json!({"draft": client.mobile_draft()?})),
+        "reply" => Ok(serde_json::to_value(
+            &legacy.context("connect a contact first")?.reply,
+        )?),
+        "chats" => client.conversations(),
+        "enroll" => {
+            require_pilot(legacy.as_ref())?;
+            enroll(&mut client, root, &key, &cmd["access"])?;
+            Ok(json!({"ready":true}))
+        }
+        "access-pool" => {
+            require_pilot(legacy.as_ref())?;
+            let pool = &cmd["packet"];
+            let codes = pool["codes"].as_array().context("invalid access code")?;
+            ensure!(
+                pool["format"] == "spora-access-pool-2" && (1..=16).contains(&codes.len()),
+                "invalid access code"
+            );
+            let mut canonical = Vec::new();
+            for code in codes {
+                let mut relays = access_relays(code)?;
+                relays.sort_by(|a, b| a.endpoint.cmp(&b.endpoint));
+                let relays = relays
+                    .into_iter()
+                    .map(|r| json!({"endpoint":r.endpoint,"token":r.token}))
+                    .collect::<Vec<_>>();
+                canonical.push(json!({"format":"spora-access-2","relays":relays}));
+            }
+            Ok(json!({"available":client.install_mobile_access(&canonical)?}))
+        }
+        "peer-offer" | "peer-accept" => {
+            require_pilot(legacy.as_ref())?;
+            connect(&mut client, root, &key, &cmd, op)
+        }
+        "peer-reply" => {
+            let (conversation, invitation) = client.mobile_reply(field(&cmd, "chat")?, now_ms())?;
+            peer_packet(&client, &conversation, invitation, true, None)
+        }
+        "group-create" => {
+            let members = serde_json::from_value(cmd["members"].clone())?;
+            let group = client.create_group(field(&cmd, "title")?, &members)?;
+            Ok(group_packet(&group))
+        }
+        "group-accept" => {
+            let group: crate::groups::Group =
+                serde_json::from_value(cmd["packet"]["group"].clone())?;
+            client.add_group(&group)?;
+            Ok(json!({"chat":group.id}))
+        }
+        "group-link" => Ok(group_packet(&client.group(field(&cmd, "chat")?)?)),
+        "draft" => Ok(json!({"draft": client.mobile_draft(chat, legacy_id)?})),
         "save-draft" => {
-            client.save_mobile_draft(field(&cmd, "request")?, field(&cmd, "text")?)?;
+            client.save_mobile_draft(
+                field(&cmd, "request")?,
+                field(&cmd, "text")?,
+                chat,
+                legacy_id,
+            )?;
             Ok(json!({}))
         }
         "send" => Ok(
-            json!({"id":client.send(field(&cmd,"request")?, &[contact.peer],field(&cmd,"text")?,now_ms())?}),
+            json!({"id":client.send_chat(field(&cmd,"request")?, chat.or(legacy_id).context("select a conversation")?,field(&cmd,"text")?,now_ms())?}),
         ),
         "diagnostics" => {
             let s = client.status()?;
@@ -441,14 +518,246 @@ pub(super) fn execute(root: &Path, key: Zeroizing<[u8; 32]>, cmd: Value) -> Resu
                 client.retry_attention()?;
             }
             if op != "timeline" {
-                client.tick(&HttpTransport::from_pem(Some(contact.ca_pem.as_bytes()))?)?;
+                let ca = legacy
+                    .as_ref()
+                    .map_or(PILOT_CA, |contact| contact.ca_pem.as_str());
+                client.tick(&HttpTransport::from_pem(Some(ca.as_bytes()))?)?;
             }
-            Ok(
-                json!({"messages":client.timeline(&contact.peer,now_ms())?,"attention":client.status()?.attention_required}),
-            )
+            let rows = chat
+                .or(legacy_id)
+                .map(|id| client.chat_rows(id, now_ms()))
+                .transpose()?
+                .unwrap_or_default();
+            let mut view = client.conversations()?;
+            view["messages"] = json!(rows);
+            view["chat"] = json!(chat.or(legacy_id));
+            view["attention"] = json!(client.status()?.attention_required);
+            Ok(view)
         }
         _ => bail!("unknown Android operation"),
     }
+}
+
+fn group_packet(group: &crate::groups::Group) -> Value {
+    json!({"format":"spora-group-1","group":group})
+}
+
+fn require_pilot(legacy: Option<&Contact>) -> Result<()> {
+    ensure!(
+        legacy.is_none_or(|contact| contact.ca_pem == PILOT_CA),
+        "pilot queues required"
+    );
+    Ok(())
+}
+
+fn pilot_sources(client: &Client) -> Result<Vec<String>> {
+    let queues = client.queues()?;
+    let mut ids = Vec::new();
+    for endpoint in PILOT_ENDPOINTS {
+        let Some(queue) = queues.iter().find(|queue| queue["endpoint"] == endpoint) else {
+            return Ok(Vec::new());
+        };
+        ids.push(field(queue, "queue_id")?.to_owned());
+    }
+    Ok(ids)
+}
+
+fn access_relays(access: &Value) -> Result<Vec<Relay>> {
+    let relays: Vec<Relay> =
+        serde_json::from_value(access["relays"].clone()).context("invalid access code")?;
+    ensure!(
+        access["format"] == "spora-access-2"
+            && relays.len() == 2
+            && relays
+                .iter()
+                .map(|relay| relay.endpoint.as_str())
+                .collect::<BTreeSet<_>>()
+                == BTreeSet::from(PILOT_ENDPOINTS)
+            && relays.iter().all(|relay| relay.reservation.is_none()
+                && relay.token.as_ref().is_some_and(|token| token.len() == 43
+                    && spora_core::from_b64(token).is_ok_and(|bytes| bytes.len() == 32))),
+        "invalid access code"
+    );
+    Ok(relays)
+}
+
+fn enroll(client: &mut Client, root: &Path, key: &[u8; 32], access: &Value) -> Result<()> {
+    enroll_with(client, root, key, access, |client, relays| {
+        provision(
+            client,
+            &HttpTransport::from_pem(Some(PILOT_CA.as_bytes()))?,
+            relays,
+            None,
+        )?;
+        Ok(())
+    })
+}
+
+fn enroll_with(
+    client: &mut Client,
+    root: &Path,
+    key: &[u8; 32],
+    access: &Value,
+    create: impl FnOnce(&mut Client, &[Relay]) -> Result<()>,
+) -> Result<()> {
+    let plan = root.join("enrollment");
+    if plan.try_exists()? {
+        let previous: Value = serde_json::from_slice(&vault::unseal(
+            key,
+            b"spora/enrollment/v2",
+            &fs::read(plan)?,
+        )?)?;
+        ensure!(previous == *access, "another access code is already bound");
+        if root.join("enrollment-ready").try_exists()? {
+            return Ok(());
+        }
+    } else {
+        if !pilot_sources(client)?.is_empty() {
+            return Ok(());
+        }
+        access_relays(access)?;
+        let bytes = Zeroizing::new(serde_json::to_vec(access)?);
+        publish(
+            root,
+            "enrollment",
+            &vault::seal(key, b"spora/enrollment/v2", &bytes)?,
+        )?;
+    }
+    create(client, &access_relays(access)?)?;
+    publish(root, "enrollment-ready", b"1")?;
+    Ok(())
+}
+
+fn peer_packet(
+    client: &Client,
+    conversation: &str,
+    offer: Invitation,
+    reply: bool,
+    access: Option<&Value>,
+) -> Result<Value> {
+    let signed = mobile_invitation_bytes(conversation, &offer, reply, access)?;
+    let signature = client.sign_mobile_invitation(&signed)?;
+    let mut packet = json!({"format":"spora-peer-2","conversation":conversation,"invitation":offer,"reply":reply});
+    packet["signature"] = json!(signature);
+    if let Some(access) = access {
+        packet["access"] = access.clone();
+    }
+    Ok(packet)
+}
+
+fn mobile_invitation_bytes(
+    conversation: &str,
+    invitation: &Invitation,
+    reply: bool,
+    access: Option<&Value>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    Ok(Zeroizing::new(serde_json::to_vec(&(
+        "spora/contact-link/v2",
+        conversation,
+        &invitation.signature,
+        reply,
+        access,
+    ))?))
+}
+
+fn connect(
+    client: &mut Client,
+    root: &Path,
+    key: &[u8; 32],
+    cmd: &Value,
+    op: &str,
+) -> Result<Value> {
+    let expected = field(cmd, "expected")?;
+    ensure!(
+        expected.len() == 64
+            && expected.bytes().all(|b| b.is_ascii_hexdigit())
+            && expected != client.device()?.fingerprint(),
+        "invalid peer fingerprint"
+    );
+    if op == "peer-offer" {
+        let ids = pilot_sources(client)?;
+        ensure!(
+            !ids.is_empty()
+                && (!root.join("enrollment").try_exists()?
+                    || root.join("enrollment-ready").try_exists()?),
+            "receiving queues required"
+        );
+        let access = cmd.get("access").filter(|access| !access.is_null());
+        if let Some(access) = access {
+            access_relays(access)?;
+        }
+        let invitation = client.mobile_offer(expected, now_ms(), &ids)?;
+        let conversation = invitation.body.invitation_id.clone();
+        let assigned = if access.is_none() && cmd["sponsor"] == true {
+            Some(client.assign_mobile_access(expected)?)
+        } else {
+            None
+        };
+        return peer_packet(
+            client,
+            &conversation,
+            invitation,
+            false,
+            access.or(assigned.as_ref()),
+        );
+    }
+    let packet = &cmd["packet"];
+    ensure!(packet["format"] == "spora-peer-2", "invalid contact link");
+    let invitation: Invitation = serde_json::from_value(packet["invitation"].clone())?;
+    let conversation = field(packet, "conversation")?;
+    let is_reply = packet["reply"].as_bool().context("invalid contact link")?;
+    ensure!(
+        if is_reply {
+            client.issued_offer(expected, conversation)?
+        } else {
+            conversation == invitation.body.invitation_id
+        },
+        "wrong conversation"
+    );
+    ensure!(
+        invitation.body.device.fingerprint() == expected,
+        "peer fingerprint mismatch"
+    );
+    let access = packet.get("access");
+    let signature: Vec<u8> = serde_json::from_value(packet["signature"].clone())?;
+    ensure!(
+        signature.len() == 64
+            && !(is_reply && access.is_some())
+            && libsignal_protocol::IdentityKey::decode(&invitation.body.device.identity)?
+                .public_key()
+                .verify_signature(
+                    &mobile_invitation_bytes(conversation, &invitation, is_reply, access)?,
+                    &signature
+                ),
+        "invalid contact link signature"
+    );
+    ensure!(
+        invitation.body.routes.len() == 2
+            && invitation
+                .body
+                .routes
+                .iter()
+                .map(|route| route.route.endpoint.as_str())
+                .collect::<BTreeSet<_>>()
+                == BTreeSet::from(PILOT_ENDPOINTS),
+        "wrong pilot relays"
+    );
+    client.check_invitation(&invitation, expected, conversation, now_ms())?;
+    let incomplete =
+        root.join("enrollment").try_exists()? && !root.join("enrollment-ready").try_exists()?;
+    if incomplete || pilot_sources(client)?.is_empty() {
+        let access = packet.get("access").context("access code required")?;
+        enroll(client, root, key, access)?;
+    }
+    let id = client.import(invitation, expected, conversation, now_ms())?;
+    let reply = if is_reply {
+        None
+    } else {
+        let ids = pilot_sources(client)?;
+        let invitation = client.invite_routes(conversation, expected, now_ms(), &ids)?;
+        Some(peer_packet(client, conversation, invitation, true, None)?)
+    };
+    Ok(json!({"chat":id,"reply":reply}))
 }
 
 fn contact_packet(conversation: &str, invitation: Invitation) -> Value {
@@ -670,3 +979,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "mobile_conversation_tests.rs"]
+mod conversation_tests;

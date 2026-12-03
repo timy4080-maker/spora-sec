@@ -7,6 +7,7 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.Insets;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.net.ConnectivityManager;
 import android.os.Build;
@@ -17,12 +18,17 @@ import android.view.WindowInsets;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import android.widget.*;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -34,17 +40,19 @@ public final class ChatActivity extends Activity {
     private final Handler timer = new Handler(android.os.Looper.getMainLooper());
     private LinearLayout root;
     private ChatView chatView;
+    private LinearLayout chatList;
     private TextView status;
     private OnBackInvokedCallback searchBack;
     private boolean connected, paired, visible, syncing, profileReady, setupBusy;
-    private boolean active, offerReady;
-    private String ownFingerprint;
+    private boolean active, offerReady, selfReady, groupChat, replyAvailable;
+    private String ownFingerprint, legacyPeer, currentChat, previousList = "";
+    private JSONArray conversations = new JSONArray();
     private AlertDialog linkDialog;
     private String sendId, sendText;
     private boolean draftDirty, restoringDraft;
     private int draftRevision;
     private final Runnable persistDraft = this::saveDraft;
-    private record DraftState(String text, int cursor, String request, String requestedText) {}
+    private record DraftState(String chat, String text, int cursor, String request, String requestedText) {}
     private final Runnable poll = new Runnable() {
         public void run() {
             if (visible && paired) sync();
@@ -106,22 +114,27 @@ public final class ChatActivity extends Activity {
         super.onPause();
     }
 
+    @Override protected void onStop() {
+        if (paired && !isChangingConfigurations()) DeliveryJob.scheduleAfterClose(this);
+        super.onStop();
+    }
+
     @Override public Object onRetainNonConfigurationInstance() {
         if (chatView == null) return getLastNonConfigurationInstance();
         EditText draft = chatView.draft();
-        return new DraftState(draft.getText().toString(), draft.getSelectionStart(), sendId, sendText);
+        return new DraftState(currentChat, draft.getText().toString(), draft.getSelectionStart(), sendId, sendText);
     }
 
     @android.annotation.SuppressLint("GestureBackNavigation") // Android 8–12 use this fallback.
     @Override public void onBackPressed() {
-        if (Build.VERSION.SDK_INT < 33 && chatView != null && chatView.closeSearch()) return;
+        if (Build.VERSION.SDK_INT < 33 && chatView != null) { leaveChat(); return; }
         super.onBackPressed();
     }
 
     private void searchChanged(boolean active) {
         if (Build.VERSION.SDK_INT < 33) return;
         if (active && searchBack == null) {
-            searchBack = () -> chatView.closeSearch();
+            searchBack = this::leaveChat;
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, searchBack);
         } else if (!active && searchBack != null) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(searchBack);
@@ -156,6 +169,9 @@ public final class ChatActivity extends Activity {
     }
     private JSONObject call(String op) throws Exception {
         return Engine.call(this, Engine.command(op));
+    }
+    private JSONObject call(String op, String chat) throws Exception {
+        return Engine.call(this, Engine.command(op).put("chat", chat));
     }
     private void job(Work work, Result done, Runnable cleanup) {
         IO.execute(() -> {
@@ -195,7 +211,10 @@ public final class ChatActivity extends Activity {
         ownFingerprint = identity.getString("fingerprint");
         active = identity.getBoolean("active");
         offerReady = identity.getBoolean("offer_ready");
+        legacyPeer = identity.optString("legacy_peer", "");
+        selfReady = identity.optBoolean("self_ready");
         if (identity.getBoolean("paired")) showConnection(identity.optBoolean("reply_needed"));
+        else if (selfReady && !active) listChats();
         else setupScreen();
         profileReady = true;
         openIncomingLink();
@@ -204,7 +223,7 @@ public final class ChatActivity extends Activity {
     private void showConnection(boolean replyNeeded) {
         connected = true;
         if (replyNeeded && !getPreferences(MODE_PRIVATE).getBoolean("entered_chat", false)) replyScreen();
-        else chat();
+        else listChats();
     }
 
     private void setupWork(String progress, Work action, Result done) {
@@ -234,9 +253,9 @@ public final class ChatActivity extends Activity {
         LinearLayout form = setupPanel();
         if (!active) {
             form.addView(title("Подключиться к пилоту"));
-            form.addView(label("Передайте оператору отпечаток телефона. Когда получите личную ссылку участия, откройте её в Spora.", 16));
+            form.addView(label("Поделитесь отпечатком телефона с человеком, который вас приглашает. Откройте его ссылку в Spora.", 16));
             form.addView(primary("Поделиться отпечатком", () -> share(ownFingerprint)));
-            form.addView(button("Вставить ссылку участия", this::paste));
+            form.addView(button("Вставить ссылку", this::paste));
         } else if (offerReady) {
             form.addView(title("Приглашение готово"));
             form.addView(label("Отправьте приглашение собеседнику. Когда он пришлёт ответную ссылку, откройте её здесь.", 16));
@@ -276,7 +295,7 @@ public final class ChatActivity extends Activity {
         })));
         form.addView(button("Перейти в чат", () -> {
             getPreferences(MODE_PRIVATE).edit().putBoolean("entered_chat", true).apply();
-            chat();
+            listChats();
         }));
         status = label("", 14); form.addView(status);
     }
@@ -303,12 +322,40 @@ public final class ChatActivity extends Activity {
             return;
         }
         try {
-            if (connected) {
+            String format = packet.optString("format");
+            if (connected && !format.equals("spora-peer-2") && !format.equals("spora-group-1") && !format.equals("spora-access-2")
+                    && !format.equals("spora-access-pool-2")) {
                 linkDialog = new AlertDialog.Builder(this).setMessage("На этом телефоне уже подключён собеседник.")
                     .setPositiveButton("Понятно", null).show();
                 return;
             }
-            switch (packet.optString("format")) {
+            switch (format) {
+                case "spora-access-pool-2":
+                    linkDialog = new AlertDialog.Builder(this).setTitle("Добавить коды доступа?")
+                        .setMessage("Spora сохранит коды на этом телефоне и добавит один код в приглашение для нового участника.")
+                        .setNegativeButton("Отмена", null).setPositiveButton("Добавить", (d, w) ->
+                            setupWork("Сохраняю коды…", () -> Engine.call(this, Engine.command("access-pool").put("packet", packet)),
+                                result -> note("Доступно кодов: " + result.optInt("available")))).show();
+                    break;
+                case "spora-peer-2":
+                    contactInvite(packet);
+                    break;
+                case "spora-access-2":
+                    linkDialog = new AlertDialog.Builder(this).setTitle("Подключить этот телефон?")
+                        .setMessage("Spora создаст входящие очереди на двух Relay стенда.")
+                        .setNegativeButton("Отмена", null).setPositiveButton("Подключить", (d, w) ->
+                            setupWork("Подключаю телефон…", () -> Engine.call(this, Engine.command("enroll").put("access", packet)), ok -> {
+                                selfReady = true;
+                                listChats();
+                            })).show();
+                    break;
+                case "spora-group-1":
+                    linkDialog = new AlertDialog.Builder(this).setTitle("Открыть приглашение в группу?")
+                        .setMessage("Spora проверит подпись создателя и контакты участников.")
+                        .setNegativeButton("Отмена", null).setPositiveButton("Открыть", (d, w) ->
+                            setupWork("Проверяю приглашение…", () -> Engine.call(this, Engine.command("group-accept").put("packet", packet)),
+                                ok -> listChats())).show();
+                    break;
                 case "spora-ticket-1":
                     linkDialog = new AlertDialog.Builder(this).setTitle("Активировать личную ссылку?")
                         .setMessage("Подтвердите, что получили ссылку от оператора пилота.")
@@ -365,13 +412,24 @@ public final class ChatActivity extends Activity {
     }
     private void support(int which) {
         if(which==0) sync();
-        if(which==1) job(()->call("retry"),r->{DeliveryJob.resume(this);render(r);note("Доставка возобновлена");},null);
+        if(which==1) {
+            String chat = currentChat;
+            job(()->call("retry", chat),r->{DeliveryJob.resume(this);MessageNotifications.arrived(this, r);render(r);note("Доставка возобновлена");},null);
+        }
         if(which==2) job(()->call("contact-link"),r->share(PilotLinks.encode(r)),null);
         if(which==3) picker(REPLY);
         if(which==4) job(()->call("diagnostics"),r->share(r.toString()),null);
         if(which==5) new AlertDialog.Builder(this).setTitle("Удалить профиль с телефона?")
             .setMessage("История и ключи будут удалены. Для нового подключения понадобится новое приглашение. Для отзыва доступа сообщите оператору номер участия.")
             .setNegativeButton("Отмена",null).setPositiveButton("Удалить данные",(d,w)->getSystemService(android.app.ActivityManager.class).clearApplicationUserData()).show();
+        if(which==6) {
+            String chat = currentChat;
+            job(() -> call("group-link", chat), packet -> share(PilotLinks.encode(packet)), null);
+        }
+        if(which==7) {
+            String chat = currentChat;
+            job(() -> call("peer-reply", chat), packet -> share(PilotLinks.encode(packet)), null);
+        }
     }
     private void picker(int kind) {
         Intent i = new Intent(kind == SETUP ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_CREATE_DOCUMENT);
@@ -422,30 +480,203 @@ public final class ChatActivity extends Activity {
                 String fp = expected.getText().toString().trim();
                 note("Проверяю приглашение и создаю очереди…");
                 job(() -> Engine.call(this, Engine.command("pair").put("setup", setup).put("expected", fp)),
-                    result -> { chat(); picker(REPLY); }, null);
+                    result -> { listChats(); picker(REPLY); }, null);
             }).show();
     }
 
-    private void chat() {
+    private String aliasKey(String id) { return id.equals(legacyPeer) ? "contact_alias" : "contact_alias:" + id; }
+
+    private String chatName(JSONObject row) {
+        if (row.optBoolean("group")) return row.optString("title", "Группа");
+        String alias = getPreferences(MODE_PRIVATE).getString(aliasKey(row.optString("id")), "");
+        if (!alias.isEmpty()) return alias;
+        String fingerprint = row.optString("fingerprint");
+        return fingerprint.length() >= 6 ? "Контакт · " + fingerprint.substring(0, 6) : "Собеседник";
+    }
+
+    private void leaveChat() {
+        if (chatView != null && !chatView.closeSearch()) listChats();
+    }
+
+    private void listChats() {
+        if (chatView != null) {
+            timer.removeCallbacks(persistDraft);
+            saveDraft();
+        }
+        searchChanged(false);
+        chatView = null;
+        currentChat = null;
+        previousList = "";
+        paired = connected;
+        LinearLayout form = setupPanel();
+        form.addView(title("Чаты"));
+        form.addView(primary("Новый контакт", () -> contactInvite(null)));
+        form.addView(button("Новая группа", this::newGroup));
+        form.addView(button("Открыть ссылку", this::paste));
+        form.addView(button("Поделиться отпечатком", () -> share(ownFingerprint)));
+        form.addView(button("Настройки уведомлений", () -> startActivity(MessageNotifications.settings(this))));
+        status = label("", 14);
+        form.addView(status);
+        chatList = column();
+        form.addView(chatList);
+        renderList();
+        job(() -> call("chats"), result -> {
+            MessageNotifications.baseline(this, result);
+            render(result);
+        }, null);
+        if (paired) {
+            DeliveryJob.schedule(this);
+            sync();
+        }
+    }
+
+    private void renderList() {
+        if (chatView != null || chatList == null || previousList.equals(conversations.toString())) return;
+        previousList = conversations.toString();
+        chatList.removeAllViews();
+        if (conversations.length() == 0) chatList.addView(label("Здесь появятся ваши диалоги", 16));
+        for (int i = 0; i < conversations.length(); i++) {
+            JSONObject row = conversations.optJSONObject(i);
+            if (row == null) continue;
+            LinearLayout card = column();
+            GradientDrawable tile = new GradientDrawable();
+            tile.setColor(Color.WHITE);
+            tile.setCornerRadius(dp(14));
+            card.setBackground(tile);
+            card.setPadding(dp(14), dp(8), dp(14), dp(8));
+            TextView name = label(chatName(row), 17);
+            name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            card.addView(name);
+            String preview = row.optString("preview", row.optBoolean("group") ? "Групповой чат" : "Личный чат");
+            TextView summary = label(preview, 14);
+            summary.setSingleLine(true);
+            summary.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            card.addView(summary);
+            card.setOnClickListener(v -> chat(row));
+            card.setFocusable(true);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+            params.bottomMargin = dp(8);
+            chatList.addView(card, params);
+        }
+    }
+
+    private void contactInvite(JSONObject received) {
+        if (setupBusy) return;
+        LinearLayout fields = column();
+        fields.setPadding(dp(20), 0, dp(20), 0);
+        EditText fingerprint = new EditText(this);
+        fingerprint.setSingleLine(true);
+        fingerprint.setHint("Отпечаток собеседника");
+        fields.addView(fingerprint);
+        EditText access = new EditText(this);
+        access.setSingleLine(true);
+        access.setHint("Код доступа для нового участника");
+        CheckBox sponsor = new CheckBox(this);
+        sponsor.setText("Подключается впервые");
+        access.setVisibility(View.GONE);
+        sponsor.setOnCheckedChangeListener((view, enabled) -> access.setVisibility(enabled ? View.VISIBLE : View.GONE));
+        if (received == null) { fields.addView(sponsor); fields.addView(access); }
+        AlertDialog prompt = new AlertDialog.Builder(this).setTitle(received == null ? "Новый контакт" : "Подключить контакт")
+            .setMessage("Сверьте отпечаток по независимому каналу. Код нужен, если собеседник подключается к Spora впервые.")
+            .setView(fields).setNegativeButton("Отмена", null).setPositiveButton(received == null ? "Создать ссылку" : "Подключить", null).show();
+        linkDialog = prompt;
+        prompt.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String expected = fingerprint.getText().toString().replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+            if (!expected.matches("[a-f0-9]{64}") || expected.equals(ownFingerprint)) {
+                fingerprint.setError("Введите подтверждённый отпечаток собеседника");
+                return;
+            }
+            JSONObject code = null;
+            boolean firstTime = received == null && sponsor.isChecked();
+            if (firstTime && !access.getText().toString().trim().isEmpty()) {
+                try { code = PilotLinks.decode(access.getText().toString().trim()); }
+                catch (Exception invalid) { access.setError("Вставьте полную ссылку доступа"); return; }
+            }
+            JSONObject grant = code;
+            prompt.dismiss();
+            setupWork("Проверяю подключение…", () -> Engine.call(this, Engine.command(received == null ? "peer-offer" : "peer-accept")
+                .put("expected", expected).put("access", grant).put("sponsor", firstTime).put("packet", received)), result -> {
+                    if (received == null) {
+                        note("Приглашение готово");
+                        share(PilotLinks.encode(result));
+                        return;
+                    }
+                    connected = true;
+                    selfReady = true;
+                    listChats();
+                    JSONObject reply = result.optJSONObject("reply");
+                    if (reply != null) share(PilotLinks.encode(reply));
+                });
+        });
+    }
+
+    private void newGroup() {
+        ArrayList<JSONObject> contacts = new ArrayList<>();
+        for (int i = 0; i < conversations.length(); i++) {
+            JSONObject row = conversations.optJSONObject(i);
+            if (row != null && !row.optBoolean("group")) contacts.add(row);
+        }
+        if (contacts.size() < 2) { note("Для группы нужны хотя бы два контакта"); return; }
+        String[] names = contacts.stream().map(this::chatName).toArray(String[]::new);
+        boolean[] selected = new boolean[names.length];
+        new AlertDialog.Builder(this).setTitle("Участники группы")
+            .setMultiChoiceItems(names, selected, (d, index, checked) -> selected[index] = checked)
+            .setNegativeButton("Отмена", null).setPositiveButton("Далее", (d, w) -> {
+                JSONArray members = new JSONArray();
+                for (int i = 0; i < selected.length; i++) if (selected[i]) members.put(contacts.get(i).optString("id"));
+                if (members.length() < 2 || members.length() > 8) { note("Выберите от двух до восьми контактов"); return; }
+                EditText title = new EditText(this);
+                title.setSingleLine(true);
+                title.setHint("Название группы");
+                new AlertDialog.Builder(this).setTitle("Новая группа").setView(title)
+                    .setMessage("Перед первым сообщением участники должны добавить друг друга и открыть приглашение в группу.")
+                    .setNegativeButton("Отмена", null).setPositiveButton("Создать", (dialog, button) -> {
+                        String groupTitle = title.getText().toString();
+                        setupWork("Создаю группу…", () -> Engine.call(this, Engine.command("group-create")
+                            .put("title", groupTitle).put("members", members)), packet -> {
+                                listChats();
+                                share(PilotLinks.encode(packet));
+                            });
+                    }).show();
+            }).show();
+    }
+
+    private void chat(JSONObject row) {
         DeliveryJob.schedule(this);
         connected = true;
         paired = true;
         root.removeAllViews();
-        chatView = new ChatView(this, this::send, this::draftEdited, this::chatMenu, this::searchChanged);
+        String id = row.optString("id");
+        currentChat = id;
+        groupChat = row.optBoolean("group");
+        replyAvailable = row.optBoolean("reply_available");
+        sendId = null;
+        sendText = null;
+        draftDirty = false;
+        draftRevision = 0;
+        Map<String, String> participants = new HashMap<>();
+        if (groupChat) for (int i = 0; i < conversations.length(); i++) {
+            JSONObject peer = conversations.optJSONObject(i);
+            if (peer != null && !peer.optBoolean("group")) participants.put(peer.optString("id"), chatName(peer));
+        }
+        ChatView view = new ChatView(this, groupChat ? null : aliasKey(id), chatName(row), participants,
+            this::listChats, this::send, this::draftEdited, this::chatMenu, searching -> {});
+        chatView = view;
+        searchChanged(true);
         root.addView(chatView, new LinearLayout.LayoutParams(-1, -1));
-        if (getLastNonConfigurationInstance() instanceof DraftState saved) {
+        if (getLastNonConfigurationInstance() instanceof DraftState saved && id.equals(saved.chat())) {
             restoreDraft(saved);
         } else {
             int revision = draftRevision;
-            job(() -> call("draft"), result -> {
+            job(() -> call("draft", id), result -> {
                 JSONObject saved = result.optJSONObject("draft");
-                if (saved != null && draftRevision == revision) {
+                if (chatView == view && saved != null && draftRevision == revision) {
                     String text = saved.getString("text");
-                    restoreDraft(new DraftState(text, text.length(), saved.getString("request"), text));
+                    restoreDraft(new DraftState(id, text, text.length(), saved.getString("request"), text));
                 }
             }, null);
         }
-        job(() -> call("timeline"), this::render, null);
+        job(() -> call("timeline", id), this::render, null);
         sync();
         if (Build.VERSION.SDK_INT >= 33 && !getPreferences(MODE_PRIVATE).getBoolean("asked", false)) {
             getPreferences(MODE_PRIVATE).edit().putBoolean("asked", true).apply();
@@ -488,11 +719,12 @@ public final class ChatActivity extends Activity {
         draftDirty = false;
         String text = chatView.draft().getText().toString();
         String request = requestFor(text);
+        String id = currentChat;
         int revision = draftRevision;
         boolean[] saved = {false};
-        job(() -> Engine.call(this, Engine.command("save-draft").put("text", text).put("request", request)),
+        job(() -> Engine.call(this, Engine.command("save-draft").put("chat", id).put("text", text).put("request", request)),
             result -> saved[0] = true, () -> {
-                if (!saved[0] && revision == draftRevision) draftDirty = true;
+                if (!saved[0] && Objects.equals(id, currentChat) && revision == draftRevision) draftDirty = true;
             });
     }
 
@@ -500,15 +732,21 @@ public final class ChatActivity extends Activity {
         PopupMenu menu = new PopupMenu(this, anchor);
         menu.getMenu().add(0, 0, 0, "Проверить доставку");
         menu.getMenu().add(0, 1, 1, "Возобновить доставку");
-        if (active) menu.getMenu().add(0, 2, 2, "Поделиться ответной ссылкой");
-        else menu.getMenu().add(0, 3, 2, "Сохранить ответ для оператора");
+        if (groupChat) menu.getMenu().add(0, 6, 2, "Поделиться ссылкой группы");
+        else if (currentChat.equals(legacyPeer)) {
+            if (active) menu.getMenu().add(0, 2, 2, "Поделиться ответной ссылкой");
+            else menu.getMenu().add(0, 3, 2, "Сохранить ответ для оператора");
+        }
+        else if (replyAvailable) menu.getMenu().add(0, 7, 2, "Поделиться ответной ссылкой");
         menu.getMenu().add(0, 4, 3, "Отправить диагностику");
         menu.getMenu().add(0, 5, 4, "Удалить профиль");
         menu.setOnMenuItemClickListener(item -> { support(item.getItemId()); return true; });
         menu.show();
     }
     private void send() {
-        EditText draft = chatView.draft();
+        ChatView view = chatView;
+        String id = currentChat;
+        EditText draft = view.draft();
         String text = draft.getText().toString();
         if (text.trim().isEmpty()) return;
         if (text.getBytes(StandardCharsets.UTF_8).length > 4096) {
@@ -517,20 +755,24 @@ public final class ChatActivity extends Activity {
         }
         final String request = requestFor(text);
         chatView.setSending(true);
-        job(() -> Engine.call(this, Engine.command("send").put("text",text).put("request",request)), sent -> {
+        job(() -> Engine.call(this, Engine.command("send").put("chat",id).put("text",text).put("request",request)), sent -> {
+            if (chatView != view) return;
             if (request.equals(sendId) && draft.getText().toString().equals(text)) draft.setText("");
-            job(() -> call("timeline"), result -> {
+            job(() -> call("timeline", id), result -> {
                 render(result);
-                chatView.scrollToEnd();
+                if (chatView == view) view.scrollToEnd();
             }, null);
             sync();
-        }, () -> chatView.setSending(false));
+        }, () -> view.setSending(false));
     }
     private void sync() {
         if (syncing) return;
         syncing = true;
-        job(() -> call("sync"), result -> {
+        String id = currentChat;
+        job(() -> call("sync", id), result -> {
+            MessageNotifications.arrived(this, result);
             render(result);
+            if (chatView == null || !Objects.equals(id, currentChat)) return;
             if (result.optInt("attention") > 0) chatView.setNotice("Доставка требует проверки · меню → Возобновить доставку", true);
             else if (DeliveryJob.paused(this)) chatView.setNotice("Фоновая доставка остановлена · меню → Возобновить доставку", true);
             else if (getSystemService(ConnectivityManager.class).getActiveNetwork() == null)
@@ -539,11 +781,11 @@ public final class ChatActivity extends Activity {
         }, () -> syncing = false);
     }
     private void render(JSONObject result) throws Exception {
-        chatView.setMessages(result.getJSONArray("messages"));
-        String latest = chatView.latestIncoming();
-        if (visible && !latest.isEmpty()) {
-            android.content.SharedPreferences prefs = getSharedPreferences("delivery", MODE_PRIVATE);
-            if (!latest.equals(prefs.getString("latest", ""))) prefs.edit().putString("latest", latest).apply();
+        JSONArray incoming = result.optJSONArray("chats");
+        if (incoming != null) conversations = incoming;
+        renderList();
+        if (chatView != null && currentChat.equals(result.optString("chat"))) {
+            chatView.setMessages(result.getJSONArray("messages"));
         }
     }
 }

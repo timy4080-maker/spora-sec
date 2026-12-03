@@ -1,6 +1,7 @@
 //! SEC-01 integration prototype. External security review is pending.
 pub const SUITE: &str = "SPORA_LIBSIGNAL_0_108_V1";
 mod client;
+mod groups;
 mod model;
 mod provider;
 mod signal;

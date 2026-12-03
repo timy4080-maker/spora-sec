@@ -246,12 +246,19 @@ pub(crate) struct MobileDraft {
     pub text: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct MobileAccess {
+    pub packet: serde_json::Value,
+    pub recipient: Option<String>,
+}
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct State {
     pub suite: String,
     pub device: Device,
     pub crypto: SignalState,
     pub sources: BTreeMap<String, LocalSource>,
     pub peers: BTreeMap<String, Peer>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, crate::groups::Group>,
     pub invitations: BTreeMap<String, Invitation>,
     // Legacy high watermark is the floor for streams first seen after upgrade.
     pub next_sequence: u64,
@@ -266,6 +273,12 @@ pub(crate) struct State {
     pub requests: BTreeMap<String, (String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mobile_draft: Option<MobileDraft>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mobile_drafts: BTreeMap<String, MobileDraft>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mobile_offers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mobile_access: BTreeMap<String, MobileAccess>,
     pub messages: BTreeMap<String, LocalMessage>,
     pub outbox: BTreeMap<String, Outgoing>,
     pub inbox: BTreeMap<String, Incoming>,
@@ -290,6 +303,7 @@ impl State {
             crypto,
             sources: BTreeMap::new(),
             peers: BTreeMap::new(),
+            groups: BTreeMap::new(),
             invitations: BTreeMap::new(),
             next_sequence: 0,
             streams: BTreeMap::new(),
@@ -298,6 +312,9 @@ impl State {
             replay_after: 0,
             requests: BTreeMap::new(),
             mobile_draft: None,
+            mobile_drafts: BTreeMap::new(),
+            mobile_offers: BTreeMap::new(),
+            mobile_access: BTreeMap::new(),
             messages: BTreeMap::new(),
             outbox: BTreeMap::new(),
             inbox: BTreeMap::new(),

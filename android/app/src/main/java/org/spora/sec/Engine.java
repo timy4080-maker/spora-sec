@@ -92,6 +92,10 @@ final class Engine {
                 case "WRONG_CONVERSATION": message = "Приглашение относится к другой переписке"; break;
                 case "ACTIVATE_FIRST": message = "Сначала откройте свою ссылку участия"; break;
                 case "INVITE_EXPIRED": message = "Приглашение просрочено. Попросите оператора выдать новые ссылки"; break;
+                case "GROUP_CONTACTS": message = "Сначала добавьте всех участников группы в контакты"; break;
+                case "ACCESS_REQUIRED": message = "Для первого подключения нужна ссылка с кодом доступа"; break;
+                case "INVALID_ACCESS": message = "Этот код доступа нельзя использовать для текущего подключения"; break;
+                case "ACCESS_POOL_EMPTY": message = "На телефоне нет свободных кодов доступа. Откройте ссылку с набором кодов"; break;
                 default: message = "Проверьте профиль и подключение"; code = "CLIENT_ERROR";
             }
             throw new IllegalStateException(message + " (" + code + ")");
