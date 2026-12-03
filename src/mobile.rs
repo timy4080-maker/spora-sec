@@ -422,6 +422,11 @@ pub(super) fn execute(root: &Path, key: Zeroizing<[u8; 32]>, cmd: Value) -> Resu
     let contact: Contact = serde_json::from_slice(&bytes)?;
     match op {
         "reply" => Ok(serde_json::to_value(contact.reply)?),
+        "draft" => Ok(json!({"draft": client.mobile_draft()?})),
+        "save-draft" => {
+            client.save_mobile_draft(field(&cmd, "request")?, field(&cmd, "text")?)?;
+            Ok(json!({}))
+        }
         "send" => Ok(
             json!({"id":client.send(field(&cmd,"request")?, &[contact.peer],field(&cmd,"text")?,now_ms())?}),
         ),
@@ -556,7 +561,24 @@ mod tests {
             alice(json!({"op":"accept","expected":bf,"packet":reply}))?["reply_needed"],
             false
         );
-        alice(json!({"op":"send","request":new_id(),"text":"Pilot hello"}))?;
+        let request = new_id();
+        alice(json!({"op":"save-draft","request":request,"text":"Pilot hello"}))?;
+        assert_eq!(
+            alice(json!({"op":"draft"}))?["draft"]["text"],
+            "Pilot hello"
+        );
+        let sent = alice(json!({"op":"send","request":request,"text":"Pilot hello"}))?;
+        alice(json!({"op":"save-draft","request":request,"text":"Pilot hello"}))?;
+        assert_eq!(alice(json!({"op":"draft"}))?["draft"], Value::Null);
+        alice(json!({"op":"save-draft","request":new_id(),"text":"Second message"}))?;
+        assert_eq!(
+            alice(json!({"op":"send","request":request,"text":"Pilot hello"}))?,
+            sent
+        );
+        assert_eq!(
+            alice(json!({"op":"draft"}))?["draft"]["text"],
+            "Second message"
+        );
         assert_eq!(
             alice(json!({"op":"timeline"}))?["messages"][0]["stage"],
             "queued"

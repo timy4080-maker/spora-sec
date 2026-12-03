@@ -375,7 +375,8 @@ impl Client {
                 };
                 Some(
                     serde_json::json!({"id":op.message_id,"outgoing":m.outgoing,"text":text,
-                "stage":stage,"routes":total,"stored":stored,"attention":attention}),
+                "stage":stage,"routes":total,"stored":stored,"attention":attention,
+                "saved_at_ms":m.saved_at_ms}),
                 )
             })
             .collect())
@@ -385,6 +386,24 @@ impl Client {
     }
     pub fn outgoing(&self) -> Result<Vec<Outgoing>> {
         Ok(self.load()?.state.outbox.into_values().collect())
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn mobile_draft(&self) -> Result<Option<MobileDraft>> {
+        Ok(self.load()?.state.mobile_draft)
+    }
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn save_mobile_draft(&mut self, request: &str, text: &str) -> Result<()> {
+        ensure!(valid_id(request) && text.len() <= 24_576, "invalid draft");
+        self.modify(|state| {
+            // An onPause save may arrive just after the same request was committed.
+            if !state.requests.contains_key(request) {
+                state.mobile_draft = (!text.is_empty()).then(|| MobileDraft {
+                    request: request.into(),
+                    text: text.into(),
+                });
+            }
+            Ok(())
+        })
     }
     pub fn add_source(&mut self, service: &str, endpoint: &str) -> Result<String> {
         self.mutate(ADMISSION_LIMIT, |s| s.add_source(service, endpoint))
@@ -513,6 +532,14 @@ impl Client {
         plan.state
             .requests
             .insert(request.into(), (signature, id.clone()));
+        if plan
+            .state
+            .mobile_draft
+            .as_ref()
+            .is_some_and(|draft| draft.request == request && draft.text == text)
+        {
+            plan.state.mobile_draft = None;
+        }
         Ok((plan, id))
     }
     pub fn send(

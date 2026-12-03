@@ -6,15 +6,17 @@ import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.Insets;
 import android.net.Uri;
 import android.net.ConnectivityManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
-import android.view.Gravity;
 import android.view.View;
+import android.view.WindowInsets;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 import android.widget.*;
-import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -27,19 +29,22 @@ import java.util.concurrent.Executors;
 
 public final class ChatActivity extends Activity {
     private static final int IDENTITY = 1, SETUP = 2, REPLY = 3;
-    private static final int INK = 0xff172c29, TEAL = 0xff146953, PAPER = 0xfff6f7f3;
+    private static final int INK = ChatView.INK, TEAL = ChatView.TEAL, PAPER = ChatView.PAPER;
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
     private final Handler timer = new Handler(android.os.Looper.getMainLooper());
-    private LinearLayout root, thread;
-    private ScrollView scroll;
-    private EditText draft;
+    private LinearLayout root;
+    private ChatView chatView;
     private TextView status;
-    private Button submit;
+    private OnBackInvokedCallback searchBack;
     private boolean connected, paired, visible, syncing, profileReady, setupBusy;
     private boolean active, offerReady;
     private String ownFingerprint;
     private AlertDialog linkDialog;
-    private String previousRows = "", sendId, sendText;
+    private String sendId, sendText;
+    private boolean draftDirty, restoringDraft;
+    private int draftRevision;
+    private final Runnable persistDraft = this::saveDraft;
+    private record DraftState(String text, int cursor, String request, String requestedText) {}
     private final Runnable poll = new Runnable() {
         public void run() {
             if (visible && paired) sync();
@@ -53,15 +58,22 @@ public final class ChatActivity extends Activity {
         super.onCreate(state);
         root = column();
         root.setBackgroundColor(PAPER);
+        if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
         setContentView(root);
         getWindow().getDecorView().setSystemUiVisibility(
             View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         root.setOnApplyWindowInsetsListener((v, i) -> {
-            v.setPadding(dp(18) + i.getSystemWindowInsetLeft(), dp(12) + i.getSystemWindowInsetTop(),
-                dp(18) + i.getSystemWindowInsetRight(), dp(10) + i.getSystemWindowInsetBottom());
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets safe = i.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                v.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+            } else {
+                v.setPadding(i.getSystemWindowInsetLeft(), i.getSystemWindowInsetTop(),
+                    i.getSystemWindowInsetRight(), i.getSystemWindowInsetBottom());
+            }
             return i;
         });
         status = label("Открываю профиль…", 14);
+        status.setPadding(dp(18), dp(12), dp(18), dp(10));
         root.addView(status);
         job(() -> call("identity"), this::showProfile, null);
     }
@@ -87,7 +99,39 @@ public final class ChatActivity extends Activity {
         openIncomingLink();
     }
     @Override protected void onPause() {
-        visible = false; timer.removeCallbacks(poll); super.onPause();
+        visible = false;
+        timer.removeCallbacks(poll);
+        timer.removeCallbacks(persistDraft);
+        saveDraft();
+        super.onPause();
+    }
+
+    @Override public Object onRetainNonConfigurationInstance() {
+        if (chatView == null) return getLastNonConfigurationInstance();
+        EditText draft = chatView.draft();
+        return new DraftState(draft.getText().toString(), draft.getSelectionStart(), sendId, sendText);
+    }
+
+    @android.annotation.SuppressLint("GestureBackNavigation") // Android 8–12 use this fallback.
+    @Override public void onBackPressed() {
+        if (Build.VERSION.SDK_INT < 33 && chatView != null && chatView.closeSearch()) return;
+        super.onBackPressed();
+    }
+
+    private void searchChanged(boolean active) {
+        if (Build.VERSION.SDK_INT < 33) return;
+        if (active && searchBack == null) {
+            searchBack = () -> chatView.closeSearch();
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, searchBack);
+        } else if (!active && searchBack != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(searchBack);
+            searchBack = null;
+        }
+    }
+
+    @Override protected void onDestroy() {
+        searchChanged(false);
+        super.onDestroy();
     }
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
     private LinearLayout column() {
@@ -133,10 +177,20 @@ public final class ChatActivity extends Activity {
         });
     }
     private void error(Exception e) {
-        status.setText("Ошибка · " + e.getMessage());
-        status.setTextColor(0xff9a3029);
+        String text = "Ошибка · " + e.getMessage();
+        if (chatView != null) chatView.setNotice(text, true);
+        else {
+            status.setText(text);
+            status.setTextColor(0xff9a3029);
+        }
     }
-    private void note(String text) { status.setTextColor(TEAL); status.setText(text); }
+    private void note(String text) {
+        if (chatView != null) chatView.setNotice(text, false);
+        else {
+            status.setTextColor(TEAL);
+            status.setText(text);
+        }
+    }
     private void showProfile(JSONObject identity) throws Exception {
         ownFingerprint = identity.getString("fingerprint");
         active = identity.getBoolean("active");
@@ -170,6 +224,7 @@ public final class ChatActivity extends Activity {
         ScrollView panel = new ScrollView(this);
         panel.setFillViewport(true);
         LinearLayout form = column();
+        form.setPadding(dp(18), dp(12), dp(18), dp(10));
         panel.addView(form);
         root.addView(panel, new LinearLayout.LayoutParams(-1, -1));
         return form;
@@ -373,100 +428,122 @@ public final class ChatActivity extends Activity {
 
     private void chat() {
         DeliveryJob.schedule(this);
-        if(android.os.Build.VERSION.SDK_INT>=33 && !getPreferences(0).getBoolean("asked",false)){getPreferences(0).edit().putBoolean("asked",true).apply();requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},73);}
-        connected = true; paired = true; root.removeAllViews(); previousRows = "";
-        LinearLayout top = new LinearLayout(this); top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(title("Переписка"), new LinearLayout.LayoutParams(0,-2,1));
-        Button menu = button("⋮", () -> {
-            java.util.LinkedHashMap<String, Integer> actions = new java.util.LinkedHashMap<>();
-            actions.put("Проверить доставку", 0);
-            actions.put("Возобновить доставку", 1);
-            if (active) actions.put("Поделиться ответной ссылкой", 2);
-            else actions.put("Сохранить ответ для оператора", 3);
-            actions.put("Отправить диагностику", 4);
-            actions.put("Удалить профиль", 5);
-            String[] names = actions.keySet().toArray(new String[0]);
-            new AlertDialog.Builder(this).setItems(names, (d, which) -> support(actions.get(names[which]))).show();
-        });
-        menu.setContentDescription("Меню переписки");
-        top.addView(menu);
-        root.addView(top);
-        status = label("", 13); root.addView(status);
-        scroll = new ScrollView(this); thread = column(); scroll.addView(thread);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1,0,1));
-        LinearLayout composer = new LinearLayout(this); composer.setGravity(Gravity.CENTER_VERTICAL);
-        draft = new EditText(this); draft.setMaxLines(4); draft.setHint("Сообщение");
-        draft.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-        composer.addView(draft, new LinearLayout.LayoutParams(0,-2,1));
-        submit = button("Отправить", this::send); composer.addView(submit); root.addView(composer);
+        connected = true;
+        paired = true;
+        root.removeAllViews();
+        chatView = new ChatView(this, this::send, this::draftEdited, this::chatMenu, this::searchChanged);
+        root.addView(chatView, new LinearLayout.LayoutParams(-1, -1));
+        if (getLastNonConfigurationInstance() instanceof DraftState saved) {
+            restoreDraft(saved);
+        } else {
+            int revision = draftRevision;
+            job(() -> call("draft"), result -> {
+                JSONObject saved = result.optJSONObject("draft");
+                if (saved != null && draftRevision == revision) {
+                    String text = saved.getString("text");
+                    restoreDraft(new DraftState(text, text.length(), saved.getString("request"), text));
+                }
+            }, null);
+        }
         job(() -> call("timeline"), this::render, null);
         sync();
+        if (Build.VERSION.SDK_INT >= 33 && !getPreferences(MODE_PRIVATE).getBoolean("asked", false)) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("asked", true).apply();
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 73);
+        }
+    }
+
+    private void restoreDraft(DraftState saved) {
+        EditText draft = chatView.draft();
+        restoringDraft = true;
+        draft.setText(saved.text());
+        draft.setSelection(Math.max(0, Math.min(saved.cursor(), draft.length())));
+        sendId = saved.request();
+        sendText = saved.requestedText();
+        restoringDraft = false;
+    }
+
+    private void draftEdited() {
+        if (restoringDraft) return;
+        draftRevision++;
+        if (!chatView.draft().getText().toString().equals(sendText)) {
+            sendId = null;
+            sendText = null;
+        }
+        draftDirty = true;
+        timer.removeCallbacks(persistDraft);
+        timer.postDelayed(persistDraft, 400);
+    }
+
+    private String requestFor(String text) {
+        if (sendId == null || !text.equals(sendText)) {
+            sendText = text;
+            sendId = UUID.randomUUID().toString().replace("-", "");
+        }
+        return sendId;
+    }
+
+    private void saveDraft() {
+        if (!draftDirty || chatView == null) return;
+        draftDirty = false;
+        String text = chatView.draft().getText().toString();
+        String request = requestFor(text);
+        int revision = draftRevision;
+        boolean[] saved = {false};
+        job(() -> Engine.call(this, Engine.command("save-draft").put("text", text).put("request", request)),
+            result -> saved[0] = true, () -> {
+                if (!saved[0] && revision == draftRevision) draftDirty = true;
+            });
+    }
+
+    private void chatMenu(View anchor) {
+        PopupMenu menu = new PopupMenu(this, anchor);
+        menu.getMenu().add(0, 0, 0, "Проверить доставку");
+        menu.getMenu().add(0, 1, 1, "Возобновить доставку");
+        if (active) menu.getMenu().add(0, 2, 2, "Поделиться ответной ссылкой");
+        else menu.getMenu().add(0, 3, 2, "Сохранить ответ для оператора");
+        menu.getMenu().add(0, 4, 3, "Отправить диагностику");
+        menu.getMenu().add(0, 5, 4, "Удалить профиль");
+        menu.setOnMenuItemClickListener(item -> { support(item.getItemId()); return true; });
+        menu.show();
     }
     private void send() {
+        EditText draft = chatView.draft();
         String text = draft.getText().toString();
         if (text.trim().isEmpty()) return;
         if (text.getBytes(StandardCharsets.UTF_8).length > 4096) {
             draft.setError("Сообщение слишком длинное. Разделите его на несколько частей");
             return;
         }
-        if (!text.equals(sendText) || sendId == null) {
-            sendText = text; sendId = UUID.randomUUID().toString().replace("-", "");
-        }
-        final String request = sendId;
-        submit.setEnabled(false);
+        final String request = requestFor(text);
+        chatView.setSending(true);
         job(() -> Engine.call(this, Engine.command("send").put("text",text).put("request",request)), sent -> {
-            if (draft.getText().toString().equals(text)) draft.setText("");
-            sendId = null; sendText = null;
-            job(() -> call("timeline"), this::render, null);
+            if (request.equals(sendId) && draft.getText().toString().equals(text)) draft.setText("");
+            job(() -> call("timeline"), result -> {
+                render(result);
+                chatView.scrollToEnd();
+            }, null);
             sync();
-        }, () -> submit.setEnabled(true));
+        }, () -> chatView.setSending(false));
     }
     private void sync() {
         if (syncing) return;
         syncing = true;
         job(() -> call("sync"), result -> {
             render(result);
-            if(result.optInt("attention")>0) note("Доставка требует проверки · меню → Возобновить доставку");
-            else if(DeliveryJob.paused(this)) note("Фоновая доставка остановлена · меню → Возобновить доставку");
-            else if(getSystemService(ConnectivityManager.class).getActiveNetwork() == null)
+            if (result.optInt("attention") > 0) chatView.setNotice("Доставка требует проверки · меню → Возобновить доставку", true);
+            else if (DeliveryJob.paused(this)) chatView.setNotice("Фоновая доставка остановлена · меню → Возобновить доставку", true);
+            else if (getSystemService(ConnectivityManager.class).getActiveNetwork() == null)
                 note("Нет сети · сообщения сохраняются в очереди");
-            else note("Последняя проверка · " + android.text.format.DateFormat.getTimeFormat(this).format(new java.util.Date()));
+            else note("");
         }, () -> syncing = false);
     }
-    private String stage(JSONObject row) {
-        switch (row.optString("stage")) {
-            case "received": return "Получено";
-            case "device_processed": return "Собеседник подтвердил получение";
-            case "relay_stored": return "Сохранено на реле · " + row.optInt("stored") + "/" + row.optInt("routes");
-            case "queued": return "В очереди на отправку";
-            case "attention": return "Доставка требует проверки";
-            case "expired_unconfirmed": return "Срок доставки истёк";
-            default: return "Подтверждение отсутствует";
-        }
-    }
     private void render(JSONObject result) throws Exception {
-        JSONArray rows = result.getJSONArray("messages");
-        String current = rows.toString();
-        if (current.equals(previousRows)) return;
-        boolean bottom = previousRows.isEmpty() || !scroll.canScrollVertically(1);
-        previousRows = current; thread.removeAllViews();
-        if (rows.length() == 0) thread.addView(label("Здесь появится ваша переписка.", 16));
-        for (int i=0; i<rows.length(); i++) {
-            JSONObject r = rows.getJSONObject(i);
-            boolean mine = r.getBoolean("outgoing");
-            if (!mine && visible) getSharedPreferences("delivery", MODE_PRIVATE).edit()
-                .putString("latest", r.getString("id")).apply();
-            LinearLayout bubble = column(); GradientDrawable bg = new GradientDrawable();
-            bg.setColor(mine ? 0xffd5ecdf : Color.WHITE); bg.setCornerRadius(dp(14));
-            bubble.setBackground(bg); bubble.setPadding(dp(12),dp(6),dp(12),dp(6));
-            TextView message = label(r.getString("text"), 17); message.setTextIsSelectable(true);
-            bubble.addView(message);
-            TextView meta = label(stage(r),12); meta.setTextColor(TEAL); bubble.addView(meta);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2,-2);
-            lp.gravity = mine ? Gravity.END : Gravity.START;
-            lp.setMargins(mine ? dp(28) : 0, dp(4), mine ? 0 : dp(28), dp(4));
-            thread.addView(bubble,lp);
+        chatView.setMessages(result.getJSONArray("messages"));
+        String latest = chatView.latestIncoming();
+        if (visible && !latest.isEmpty()) {
+            android.content.SharedPreferences prefs = getSharedPreferences("delivery", MODE_PRIVATE);
+            if (!latest.equals(prefs.getString("latest", ""))) prefs.edit().putString("latest", latest).apply();
         }
-        if (bottom) scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
     }
 }

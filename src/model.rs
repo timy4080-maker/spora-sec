@@ -241,6 +241,11 @@ pub(crate) struct ReceiptIntent {
     pub conversation: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct MobileDraft {
+    pub request: String,
+    pub text: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct State {
     pub suite: String,
     pub device: Device,
@@ -259,6 +264,8 @@ pub(crate) struct State {
     #[serde(default)]
     pub replay_after: i64,
     pub requests: BTreeMap<String, (String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_draft: Option<MobileDraft>,
     pub messages: BTreeMap<String, LocalMessage>,
     pub outbox: BTreeMap<String, Outgoing>,
     pub inbox: BTreeMap<String, Incoming>,
@@ -290,6 +297,7 @@ impl State {
             receipt_cache: BTreeMap::new(),
             replay_after: 0,
             requests: BTreeMap::new(),
+            mobile_draft: None,
             messages: BTreeMap::new(),
             outbox: BTreeMap::new(),
             inbox: BTreeMap::new(),
